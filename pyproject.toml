@@ -14,8 +14,8 @@ authors = [{ name = "Your Name" }]
 dependencies = [
     "pre-commit",
     "trimesh",
-    "torch>=2",
-    "torchvision",
+    # "torch>=2",  # Using system PyTorch for Jetson
+    # "torchvision",  # Skipping due to Jetson compatibility issues
     "einops",
     "huggingface_hub",
     "imageio",

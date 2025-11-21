@@ -14,8 +14,10 @@ import argparse
 from datetime import datetime
 import time
 from pathlib import Path
-from flask import Flask, Response, render_template_string
+from flask import Flask, Response, render_template_string, jsonify
 import threading
+import json
+import base64
 
 from depth_anything_3.api import DepthAnything3
 
@@ -44,13 +46,17 @@ class DepthStreamProcessor:
         }
     }
 
-    def __init__(self, rtsp_url, model_name="depth-anything/DA3-SMALL", mode='low-latency'):
+    def __init__(self, rtsp_url, model_name="depth-anything/DA3-SMALL", mode='low-latency', input_scale=1.0):
         self.rtsp_url = rtsp_url
         self.running = False
         self.current_frame = None
+        self.latest_depth = None
+        self.latest_rgb = None
+        self.latest_intrinsics = None
         self.fps = 0
         self.inference_time = 0
         self.frame_lock = threading.Lock()
+        self.input_scale = input_scale  # Scale factor for input resolution (1.0=original, 2.0=double, etc.)
 
         # Load mode configuration
         if mode not in self.MODES:
@@ -141,12 +147,26 @@ class DepthStreamProcessor:
                 start_time = time.time()
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
+                # Scale input if requested for higher resolution depth
+                if self.input_scale != 1.0:
+                    h, w = frame_rgb.shape[:2]
+                    new_h, new_w = int(h * self.input_scale), int(w * self.input_scale)
+                    frame_rgb_scaled = cv2.resize(frame_rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+                else:
+                    frame_rgb_scaled = frame_rgb
+
                 # Run inference (model already in FP16 if enabled)
                 with torch.no_grad():
-                    prediction = self.model.inference([frame_rgb])
+                    prediction = self.model.inference([frame_rgb_scaled])
 
                 depth = prediction.depth[0]
                 self.inference_time = (time.time() - start_time) * 1000  # ms
+
+                # Store latest data for point cloud generation
+                with self.frame_lock:
+                    self.latest_depth = depth.copy()
+                    self.latest_rgb = frame_rgb.copy()
+                    self.latest_intrinsics = prediction.intrinsics[0].copy()
 
                 # Visualize depth
                 depth_norm = ((depth - depth.min()) / (depth.max() - depth.min()) * 255).astype(np.uint8)
@@ -198,6 +218,67 @@ class DepthStreamProcessor:
                 return jpeg.tobytes()
         return None
 
+    def generate_point_cloud(self, downsample=4):
+        """Generate point cloud from latest depth, RGB, and intrinsics
+
+        Args:
+            downsample: Factor to downsample point cloud (4 = every 4th pixel)
+
+        Returns:
+            dict with 'positions' and 'colors' arrays, or None if no data
+        """
+        with self.frame_lock:
+            if self.latest_depth is None or self.latest_rgb is None or self.latest_intrinsics is None:
+                return None
+
+            depth = self.latest_depth.copy()
+            rgb = self.latest_rgb.copy()
+            intrinsics = self.latest_intrinsics.copy()
+
+        # Resize RGB to match depth dimensions (depth is model output size)
+        import cv2
+        h, w = depth.shape
+        if rgb.shape[0] != h or rgb.shape[1] != w:
+            rgb = cv2.resize(rgb, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        # Get camera parameters
+        fx, fy = intrinsics[0, 0], intrinsics[1, 1]
+        cx, cy = intrinsics[0, 2], intrinsics[1, 2]
+
+        # Generate pixel coordinates (downsampled for performance)
+        u_coords = np.arange(0, w, downsample)
+        v_coords = np.arange(0, h, downsample)
+        u_grid, v_grid = np.meshgrid(u_coords, v_coords)
+
+        # Get depth and color values at these coordinates
+        depth_sampled = depth[::downsample, ::downsample]
+        rgb_sampled = rgb[::downsample, ::downsample]
+
+        # Unproject to 3D
+        z = depth_sampled
+        x = (u_grid - cx) * z / fx
+        y = (v_grid - cy) * z / fy
+
+        # Flip both axes for correct orientation
+        # X: mirror the horizontal axis for proper left-right orientation
+        # Y: flip vertical (camera Y=down, 3D viz Y=up)
+        x = -x
+        y = -y
+
+        # Flatten arrays
+        positions = np.stack([x.ravel(), y.ravel(), z.ravel()], axis=1)
+        colors = rgb_sampled.reshape(-1, 3)
+
+        # Filter out invalid points (depth = 0 or too far)
+        valid_mask = (z.ravel() > 0) & (z.ravel() < 50)  # Filter depth > 50m
+        positions = positions[valid_mask]
+        colors = colors[valid_mask]
+
+        return {
+            'positions': positions.tolist(),
+            'colors': colors.tolist()
+        }
+
     def stop(self):
         """Stop processing"""
         self.running = False
@@ -210,6 +291,8 @@ HTML_TEMPLATE = """
 <html>
 <head>
     <title>RTSP Depth Viewer</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
     <style>
         body {
             margin: 0;
@@ -230,12 +313,22 @@ HTML_TEMPLATE = """
         .stream-container {
             max-width: 100%;
             margin: 0 auto;
+            position: relative;
         }
         img {
             max-width: 100%;
             height: auto;
             border: 2px solid #4CAF50;
             border-radius: 8px;
+        }
+        #pointcloud-container {
+            width: 100%;
+            max-width: 1280px;
+            height: 720px;
+            margin: 0 auto;
+            border: 2px solid #4CAF50;
+            border-radius: 8px;
+            display: none;
         }
         .controls {
             margin-top: 20px;
@@ -253,6 +346,9 @@ HTML_TEMPLATE = """
         button:hover {
             background: #45a049;
         }
+        button.active {
+            background: #2E7D32;
+        }
         .status {
             margin-top: 10px;
             padding: 10px;
@@ -265,24 +361,231 @@ HTML_TEMPLATE = """
 <body>
     <h1>🚀 RTSP Depth Estimation Viewer</h1>
     <div class="info">
-        <div>Original Feed | Depth Map</div>
+        <div id="view-mode-label">Original Feed | Depth Map</div>
         <div class="status">
-            <span>Press F11 for fullscreen</span>
+            <span>Press F11 for fullscreen | Drag to rotate in 3D view</span>
         </div>
     </div>
 
-    <div class="stream-container">
+    <div class="stream-container" id="stream-container">
         <img src="{{ url_for('video_feed') }}" alt="Depth Stream">
     </div>
 
+    <div id="pointcloud-container"></div>
+
     <div class="controls">
+        <button id="toggle-view" onclick="toggleView()">🔄 Switch to 3D</button>
         <button onclick="location.reload()">🔄 Refresh</button>
         <button onclick="window.open('{{ url_for('snapshot') }}', '_blank')">📸 Snapshot</button>
+    </div>
+
+    <div class="controls" id="3d-controls" style="display: none;">
+        <button onclick="setView('front')">👁️ Front View</button>
+        <button onclick="setView('top')">⬆️ Top View</button>
+        <button onclick="setView('side')">↔️ Side View</button>
+        <button onclick="toggleAutoRotate()">🔄 <span id="rotate-label">Auto-Rotate</span></button>
+        <button onclick="resetView()">🎯 Reset View</button>
     </div>
 
     <div class="info" style="margin-top: 20px;">
         <small>Running on Jetson AGX | Model: DA3-SMALL</small>
     </div>
+
+    <script>
+        let scene, camera, renderer, points, controls;
+        let viewMode = '2d'; // '2d' or '3d'
+        let autoRotate = false;
+
+        function init3D() {
+            const container = document.getElementById('pointcloud-container');
+
+            // Scene
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x1a1a1a);
+
+            // Camera
+            camera = new THREE.PerspectiveCamera(
+                75,
+                container.clientWidth / container.clientHeight,
+                0.1,
+                1000
+            );
+            camera.position.set(3, 3, 5);  // Better default angle
+
+            // Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(container.clientWidth, container.clientHeight);
+            container.appendChild(renderer.domElement);
+
+            // Controls - no rotation limits
+            controls = new THREE.OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.screenSpacePanning = false;
+            controls.minDistance = 1;
+            controls.maxDistance = 50;
+            controls.autoRotate = false;
+            controls.autoRotateSpeed = 2.0;
+            // No rotation limits - full 360 degree rotation enabled
+            controls.enableRotate = true;
+
+            // Add axes helper
+            const axesHelper = new THREE.AxesHelper(5);
+            scene.add(axesHelper);
+
+            // Add grid helper for reference
+            const gridHelper = new THREE.GridHelper(10, 10, 0x444444, 0x222222);
+            scene.add(gridHelper);
+
+            // Add ambient light
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
+            scene.add(ambientLight);
+
+            // Start animation loop
+            animate();
+        }
+
+        function setView(viewType) {
+            if (!camera || !controls) return;
+
+            // Preset camera positions for different views
+            switch(viewType) {
+                case 'front':
+                    camera.position.set(0, 0, 10);
+                    break;
+                case 'top':
+                    camera.position.set(0, 10, 0);
+                    break;
+                case 'side':
+                    camera.position.set(10, 0, 0);
+                    break;
+            }
+            controls.target.set(0, 0, 0);
+            controls.update();
+        }
+
+        function resetView() {
+            if (!camera || !controls) return;
+            camera.position.set(3, 3, 5);
+            controls.target.set(0, 0, 0);
+            controls.update();
+        }
+
+        function toggleAutoRotate() {
+            if (!controls) return;
+            autoRotate = !autoRotate;
+            controls.autoRotate = autoRotate;
+            document.getElementById('rotate-label').textContent =
+                autoRotate ? 'Stop Rotate' : 'Auto-Rotate';
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        function updatePointCloud() {
+            if (viewMode !== '3d') return;
+
+            fetch('{{ url_for("pointcloud") }}')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.error) {
+                        console.error(data.error);
+                        return;
+                    }
+
+                    // Remove old points
+                    if (points) {
+                        scene.remove(points);
+                    }
+
+                    // Create geometry
+                    const geometry = new THREE.BufferGeometry();
+
+                    // Convert positions and colors to Float32Array
+                    const positions = new Float32Array(data.positions.flat());
+                    const colors = new Float32Array(data.colors.flat().map(c => c / 255.0));
+
+                    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+                    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+                    // Create material
+                    const material = new THREE.PointsMaterial({
+                        size: 0.05,
+                        vertexColors: true,
+                        sizeAttenuation: true
+                    });
+
+                    // Create points
+                    points = new THREE.Points(geometry, material);
+                    scene.add(points);
+
+                    // Center the point cloud
+                    geometry.computeBoundingBox();
+                    const center = new THREE.Vector3();
+                    geometry.boundingBox.getCenter(center);
+                    points.position.sub(center);
+                })
+                .catch(error => console.error('Error fetching point cloud:', error));
+        }
+
+        function toggleView() {
+            const streamContainer = document.getElementById('stream-container');
+            const pointcloudContainer = document.getElementById('pointcloud-container');
+            const toggleButton = document.getElementById('toggle-view');
+            const viewLabel = document.getElementById('view-mode-label');
+            const controls3D = document.getElementById('3d-controls');
+
+            if (viewMode === '2d') {
+                // Switch to 3D
+                viewMode = '3d';
+                streamContainer.style.display = 'none';
+                pointcloudContainer.style.display = 'block';
+                controls3D.style.display = 'block';
+                toggleButton.textContent = '🔄 Switch to 2D';
+                toggleButton.classList.add('active');
+                viewLabel.textContent = '3D Point Cloud View';
+
+                // Initialize 3D if not already done
+                if (!renderer) {
+                    init3D();
+                }
+
+                // Update point cloud immediately and then every 500ms
+                updatePointCloud();
+                if (window.pointCloudInterval) {
+                    clearInterval(window.pointCloudInterval);
+                }
+                window.pointCloudInterval = setInterval(updatePointCloud, 500);
+            } else {
+                // Switch to 2D
+                viewMode = '2d';
+                streamContainer.style.display = 'block';
+                pointcloudContainer.style.display = 'none';
+                controls3D.style.display = 'none';
+                toggleButton.textContent = '🔄 Switch to 3D';
+                toggleButton.classList.remove('active');
+                viewLabel.textContent = 'Original Feed | Depth Map';
+
+                // Stop updating point cloud
+                if (window.pointCloudInterval) {
+                    clearInterval(window.pointCloudInterval);
+                }
+            }
+        }
+
+        // Handle window resize
+        window.addEventListener('resize', () => {
+            if (renderer && viewMode === '3d') {
+                const container = document.getElementById('pointcloud-container');
+                camera.aspect = container.clientWidth / container.clientHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(container.clientWidth, container.clientHeight);
+            }
+        });
+    </script>
 </body>
 </html>
 """
@@ -324,6 +627,18 @@ def stats():
         'running': processor.running
     }
 
+@app.route('/pointcloud')
+def pointcloud():
+    """Return current point cloud as JSON"""
+    # Get downsample parameter from query string (default: 4)
+    # Lower value = more points but slower (1=no downsampling, 2=half, 4=quarter)
+    from flask import request
+    downsample = int(request.args.get('downsample', 2))  # Changed default to 2 for denser clouds
+    pc_data = processor.generate_point_cloud(downsample=downsample)
+    if pc_data is not None:
+        return jsonify(pc_data)
+    return jsonify({'error': 'No point cloud data available'}), 404
+
 def main():
     parser = argparse.ArgumentParser(
         description='Web-based RTSP Depth Viewer with configurable performance modes',
@@ -347,6 +662,8 @@ Performance Modes:
                        help='Host to bind to (default: 0.0.0.0)')
     parser.add_argument('--skip-frames', type=int, default=0,
                        help='Skip N frames between processing (0=process all, default: 0)')
+    parser.add_argument('--input-scale', type=float, default=1.0,
+                       help='Scale input resolution for higher quality depth (1.0=original 1920x1080, 2.0=double to 3840x2160, default: 1.0)')
 
     args = parser.parse_args()
 
@@ -357,7 +674,7 @@ Performance Modes:
     print("=" * 60)
 
     # Create processor with selected mode
-    processor = DepthStreamProcessor(args.rtsp_url, args.model, mode=args.mode)
+    processor = DepthStreamProcessor(args.rtsp_url, args.model, mode=args.mode, input_scale=args.input_scale)
 
     # Start processing in background thread
     processing_thread = threading.Thread(
@@ -380,6 +697,8 @@ Performance Modes:
     print(f"   • Buffer flush: {mode_config['buffer_flush_frames']} frames")
     print(f"   • JPEG quality: {mode_config['jpeg_quality']}")
     print(f"   • Transport: {'UDP (low latency)' if mode_config['use_udp'] else 'TCP (reliable)'}")
+    if args.input_scale != 1.0:
+        print(f"   • Input resolution scale: {args.input_scale}x (higher quality depth)")
     print(f"   • CUDA optimizations: enabled")
     print(f"   • cuDNN benchmark: enabled")
     print(f"   • TF32 math: enabled")

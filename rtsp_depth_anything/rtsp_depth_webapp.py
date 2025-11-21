@@ -27,7 +27,7 @@ class DepthStreamProcessor:
     # Performance mode presets
     MODES = {
         'low-latency': {
-            'buffer_flush_frames': 5,
+            'buffer_flush_frames': 15,  # Flush more frames to prevent buffer buildup
             'jpeg_quality': 60,
             'use_udp': True,
             'description': 'Ultra-low latency (~500ms) with acceptable quality'
@@ -279,6 +279,133 @@ class DepthStreamProcessor:
             'colors': colors.tolist()
         }
 
+    def generate_gaussian_splat(self, downsample=4):
+        """Generate Gaussian splat data from latest depth, RGB, and intrinsics
+
+        Args:
+            downsample: Factor to downsample splats (4 = every 4th pixel)
+
+        Returns:
+            PLY format binary data, or None if no data
+        """
+        with self.frame_lock:
+            if self.latest_depth is None or self.latest_rgb is None or self.latest_intrinsics is None:
+                return None
+
+            depth = self.latest_depth.copy()
+            rgb = self.latest_rgb.copy()
+            intrinsics = self.latest_intrinsics.copy()
+
+        # Resize RGB to match depth dimensions
+        import cv2
+        h, w = depth.shape
+        if rgb.shape[0] != h or rgb.shape[1] != w:
+            rgb = cv2.resize(rgb, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        # Get camera parameters
+        fx, fy = intrinsics[0, 0], intrinsics[1, 1]
+        cx, cy = intrinsics[0, 2], intrinsics[1, 2]
+
+        # Generate pixel coordinates (downsampled)
+        u_coords = np.arange(0, w, downsample)
+        v_coords = np.arange(0, h, downsample)
+        u_grid, v_grid = np.meshgrid(u_coords, v_coords)
+
+        # Get depth and color values
+        depth_sampled = depth[::downsample, ::downsample]
+        rgb_sampled = rgb[::downsample, ::downsample]
+
+        # Unproject to 3D
+        z = depth_sampled
+        x = (u_grid - cx) * z / fx
+        y = (v_grid - cy) * z / fy
+
+        # Flip axes for correct orientation
+        x = -x
+        y = -y
+
+        # Flatten arrays
+        positions = np.stack([x.ravel(), y.ravel(), z.ravel()], axis=1).astype(np.float32)
+        colors = rgb_sampled.reshape(-1, 3).astype(np.uint8)
+
+        # Filter valid points
+        valid_mask = (z.ravel() > 0) & (z.ravel() < 50)
+        positions = positions[valid_mask]
+        colors = colors[valid_mask]
+
+        n_points = len(positions)
+        if n_points == 0:
+            return None
+
+        # Generate Gaussian parameters
+        # Scales: uniform small size for each Gaussian
+        scale = 0.02  # Small splat size for better quality
+        scales = np.full((n_points, 3), scale, dtype=np.float32)
+
+        # Rotation: identity quaternion (no rotation)
+        # Format: [w, x, y, z] normalized
+        rotations = np.zeros((n_points, 4), dtype=np.float32)
+        rotations[:, 0] = 1.0  # w=1, x=y=z=0 (identity)
+
+        # Opacity: full opacity
+        opacities = np.ones((n_points, 1), dtype=np.float32)
+
+        # Spherical harmonics DC component (0th order) from RGB
+        # Convert RGB [0-255] to SH coefficients
+        sh_dc = (colors.astype(np.float32) / 255.0 - 0.5) / 0.28209479177387814  # SH normalization constant
+
+        # Create PLY file
+        import struct
+        from io import BytesIO
+
+        buffer = BytesIO()
+
+        # PLY header
+        header = f"""ply
+format binary_little_endian 1.0
+element vertex {n_points}
+property float x
+property float y
+property float z
+property float nx
+property float ny
+property float nz
+property float f_dc_0
+property float f_dc_1
+property float f_dc_2
+property float opacity
+property float scale_0
+property float scale_1
+property float scale_2
+property float rot_0
+property float rot_1
+property float rot_2
+property float rot_3
+end_header
+"""
+        buffer.write(header.encode('ascii'))
+
+        # Normals (pointing towards camera)
+        normals = np.zeros((n_points, 3), dtype=np.float32)
+        normals[:, 2] = -1.0  # Point towards camera
+
+        # Write binary data
+        for i in range(n_points):
+            # Position
+            buffer.write(struct.pack('fff', positions[i, 0], positions[i, 1], positions[i, 2]))
+            # Normal
+            buffer.write(struct.pack('fff', normals[i, 0], normals[i, 1], normals[i, 2]))
+            # SH DC component (RGB)
+            buffer.write(struct.pack('fff', sh_dc[i, 0], sh_dc[i, 1], sh_dc[i, 2]))
+            # Opacity
+            buffer.write(struct.pack('f', opacities[i, 0]))
+            # Scale
+            buffer.write(struct.pack('fff', scales[i, 0], scales[i, 1], scales[i, 2]))
+            # Rotation (quaternion)
+            buffer.write(struct.pack('ffff', rotations[i, 0], rotations[i, 1], rotations[i, 2], rotations[i, 3]))
+
+        return buffer.getvalue()
+
     def stop(self):
         """Stop processing"""
         self.running = False
@@ -410,7 +537,8 @@ HTML_TEMPLATE = """
                 0.1,
                 1000
             );
-            camera.position.set(3, 3, 5);  // Better default angle
+            // Camera slightly back from origin, looking through the lens into the scene
+            camera.position.set(0, 0, -1);
 
             // Renderer
             renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -422,12 +550,13 @@ HTML_TEMPLATE = """
             controls.enableDamping = true;
             controls.dampingFactor = 0.05;
             controls.screenSpacePanning = false;
-            controls.minDistance = 1;
+            controls.minDistance = 0.1;  // Allow getting close to origin
             controls.maxDistance = 50;
             controls.autoRotate = false;
             controls.autoRotateSpeed = 2.0;
-            // No rotation limits - full 360 degree rotation enabled
             controls.enableRotate = true;
+            // Look into the scene (positive Z is depth)
+            controls.target.set(0, 0, 5);
 
             // Add axes helper
             const axesHelper = new THREE.AxesHelper(5);
@@ -449,25 +578,30 @@ HTML_TEMPLATE = """
             if (!camera || !controls) return;
 
             // Preset camera positions for different views
+            // 'front' = camera-through-lens view
             switch(viewType) {
                 case 'front':
-                    camera.position.set(0, 0, 10);
+                    // Camera slightly back, looking through the lens
+                    camera.position.set(0, 0, -1);
+                    controls.target.set(0, 0, 5);
                     break;
                 case 'top':
-                    camera.position.set(0, 10, 0);
+                    camera.position.set(0, 10, 5);
+                    controls.target.set(0, 0, 5);
                     break;
                 case 'side':
-                    camera.position.set(10, 0, 0);
+                    camera.position.set(10, 0, 5);
+                    controls.target.set(0, 0, 5);
                     break;
             }
-            controls.target.set(0, 0, 0);
             controls.update();
         }
 
         function resetView() {
             if (!camera || !controls) return;
-            camera.position.set(3, 3, 5);
-            controls.target.set(0, 0, 0);
+            // Camera slightly back from origin, looking through the lens into the scene
+            camera.position.set(0, 0, -1);
+            controls.target.set(0, 0, 5);
             controls.update();
         }
 
@@ -638,6 +772,17 @@ def pointcloud():
     if pc_data is not None:
         return jsonify(pc_data)
     return jsonify({'error': 'No point cloud data available'}), 404
+
+@app.route('/gaussian_splat.ply')
+def gaussian_splat():
+    """Return current Gaussian splat data as PLY file"""
+    from flask import request, Response
+    downsample = int(request.args.get('downsample', 2))  # Default: 2 for denser splats
+    ply_data = processor.generate_gaussian_splat(downsample=downsample)
+    if ply_data is not None:
+        return Response(ply_data, mimetype='application/octet-stream',
+                       headers={'Content-Disposition': 'attachment; filename=splat.ply'})
+    return jsonify({'error': 'No Gaussian splat data available'}), 404
 
 def main():
     parser = argparse.ArgumentParser(

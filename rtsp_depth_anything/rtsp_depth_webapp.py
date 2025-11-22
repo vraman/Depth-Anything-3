@@ -46,17 +46,23 @@ class DepthStreamProcessor:
         }
     }
 
-    def __init__(self, rtsp_url, model_name="depth-anything/DA3-SMALL", mode='low-latency', input_scale=1.0):
+    def __init__(self, rtsp_url, model_name="depth-anything/DA3-SMALL", mode='low-latency', input_scale=1.0, enable_gs=False):
         self.rtsp_url = rtsp_url
         self.running = False
         self.current_frame = None
         self.latest_depth = None
         self.latest_rgb = None
         self.latest_intrinsics = None
+        self.latest_gs_frame = None  # Server-rendered GS frame
         self.fps = 0
         self.inference_time = 0
+        self.gs_inference_time = 0
         self.frame_lock = threading.Lock()
+        self.gs_lock = threading.Lock()
         self.input_scale = input_scale  # Scale factor for input resolution (1.0=original, 2.0=double, etc.)
+        self.enable_gs = enable_gs
+        self.gs_model = None
+        self.gs_model_loaded = False
 
         # Load mode configuration
         if mode not in self.MODES:
@@ -406,6 +412,113 @@ end_header
 
         return buffer.getvalue()
 
+    def load_gs_model(self):
+        """Load DA3NESTED-GIANT-LARGE model for true Gaussian splatting (on-demand)"""
+        if self.gs_model_loaded:
+            return True
+
+        try:
+            gs_model_name = "depth-anything/DA3NESTED-GIANT-LARGE"
+            print(f"🔄 Loading GS model: {gs_model_name}...")
+            self.gs_model = DepthAnything3.from_pretrained(gs_model_name)
+            self.gs_model = self.gs_model.to(device=self.device)
+            self.gs_model.eval()
+            self.gs_model_loaded = True
+            print("✅ GS model loaded!")
+            return True
+        except Exception as e:
+            print(f"❌ Failed to load GS model: {e}")
+            return False
+
+    def render_gs_frame(self):
+        """Run GS inference and render using gsplat"""
+        if not self.gs_model_loaded:
+            return None
+
+        with self.frame_lock:
+            if self.latest_rgb is None:
+                return None
+            frame_rgb = self.latest_rgb.copy()
+
+        try:
+            from depth_anything_3.model.utils.gs_renderer import run_renderer_in_chunk_w_trj_mode
+
+            start_time = time.time()
+
+            # Run inference with GS enabled
+            with torch.no_grad():
+                prediction = self.gs_model.inference(
+                    [frame_rgb],
+                    infer_gs=True,
+                    process_res=504
+                )
+
+            if prediction.gaussians is None:
+                print("⚠️ No Gaussians generated")
+                return None
+
+            # Get camera parameters for rendering
+            gaussians = prediction.gaussians
+            h, w = prediction.depth.shape[-2:]
+
+            # Use predicted camera parameters with correct shape [batch, view, ...]
+            # Add batch dimension with unsqueeze(0): [V, 4, 4] -> [1, V, 4, 4]
+            extrinsics = torch.from_numpy(prediction.extrinsics).unsqueeze(0).to(self.device).float()
+            intrinsics = torch.from_numpy(prediction.intrinsics).unsqueeze(0).to(self.device).float()
+
+            # Scale extrinsics translation if metric depth
+            if prediction.is_metric and prediction.scale_factor is not None:
+                extrinsics[:, :, :3, 3] /= prediction.scale_factor
+
+            # Render using the chunk renderer with "original" trajectory (no interpolation)
+            rendered_color, rendered_depth = run_renderer_in_chunk_w_trj_mode(
+                gaussians=gaussians,
+                extrinsics=extrinsics,
+                intrinsics=intrinsics,  # unnormalized intrinsics
+                image_shape=(h, w),
+                chunk_size=1,
+                trj_mode="original",
+                use_sh=True,
+                enable_tqdm=False
+            )
+
+            # Convert to numpy image (H, W, 3) uint8
+            # rendered_color shape: [batch, views, C, H, W]
+            gs_image = rendered_color[0, 0].permute(1, 2, 0).cpu().numpy()
+            gs_image = (gs_image.clip(0, 1) * 255).astype(np.uint8)
+
+            # Resize to match original frame size
+            gs_image = cv2.resize(gs_image, (frame_rgb.shape[1], frame_rgb.shape[0]))
+
+            self.gs_inference_time = (time.time() - start_time) * 1000
+
+            # Add info overlay
+            info_text = f"GS Render: {self.gs_inference_time:.0f}ms"
+            cv2.putText(gs_image, info_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
+                       0.8, (0, 255, 0), 2)
+
+            with self.gs_lock:
+                self.latest_gs_frame = gs_image.copy()
+
+            return gs_image
+
+        except Exception as e:
+            print(f"❌ GS render error: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+
+    def get_gs_frame(self):
+        """Get latest GS rendered frame as JPEG"""
+        with self.gs_lock:
+            if self.latest_gs_frame is not None:
+                # Convert RGB to BGR for cv2.imencode
+                frame_bgr = cv2.cvtColor(self.latest_gs_frame, cv2.COLOR_RGB2BGR)
+                ret, jpeg = cv2.imencode('.jpg', frame_bgr,
+                                        [cv2.IMWRITE_JPEG_QUALITY, 85])
+                return jpeg.tobytes()
+        return None
+
     def stop(self):
         """Stop processing"""
         self.running = False
@@ -448,7 +561,7 @@ HTML_TEMPLATE = """
             border: 2px solid #4CAF50;
             border-radius: 8px;
         }
-        #pointcloud-container {
+        #pointcloud-container, #splat-container {
             width: 100%;
             max-width: 1280px;
             height: 720px;
@@ -456,6 +569,9 @@ HTML_TEMPLATE = """
             border: 2px solid #4CAF50;
             border-radius: 8px;
             display: none;
+        }
+        #splat-container {
+            border-color: #FF9800;
         }
         .controls {
             margin-top: 20px;
@@ -499,9 +615,13 @@ HTML_TEMPLATE = """
     </div>
 
     <div id="pointcloud-container"></div>
+    <div id="splat-container">
+        <img id="gs-image" alt="Loading Gaussian Splat..." style="width:100%; height:100%; object-fit:contain;">
+    </div>
 
     <div class="controls">
-        <button id="toggle-view" onclick="toggleView()">🔄 Switch to 3D</button>
+        <button id="toggle-view" onclick="toggleView('3d')">🔄 Switch to 3D</button>
+        <button id="toggle-splat" onclick="toggleView('splat')">✨ 3DGS</button>
         <button onclick="location.reload()">🔄 Refresh</button>
         <button onclick="window.open('{{ url_for('snapshot') }}', '_blank')">📸 Snapshot</button>
     </div>
@@ -520,7 +640,7 @@ HTML_TEMPLATE = """
 
     <script>
         let scene, camera, renderer, points, controls;
-        let viewMode = '2d'; // '2d' or '3d'
+        let viewMode = '2d'; // '2d', '3d', or 'splat'
         let autoRotate = false;
 
         function init3D() {
@@ -572,6 +692,43 @@ HTML_TEMPLATE = """
 
             // Start animation loop
             animate();
+        }
+
+        let gsModelLoaded = false;
+        let gsLoading = false;
+
+        async function loadGSModel() {
+            if (gsModelLoaded || gsLoading) return gsModelLoaded;
+            gsLoading = true;
+
+            document.getElementById('view-mode-label').textContent = 'Loading GS Model (DA3NESTED-GIANT-LARGE)...';
+
+            try {
+                const response = await fetch('/load_gs_model');
+                const data = await response.json();
+                if (data.status === 'ok') {
+                    gsModelLoaded = true;
+                    console.log('GS model loaded successfully');
+                } else {
+                    console.error('Failed to load GS model:', data.message);
+                }
+            } catch (error) {
+                console.error('Error loading GS model:', error);
+            }
+
+            gsLoading = false;
+            return gsModelLoaded;
+        }
+
+        function updateGSFrame() {
+            if (viewMode !== 'splat' || !gsModelLoaded) return;
+
+            // Fetch GS rendered frame from server
+            const gsImage = document.getElementById('gs-image');
+            if (gsImage) {
+                // Add timestamp to prevent caching
+                gsImage.src = '/gs_frame?' + new Date().getTime();
+            }
         }
 
         function setView(viewType) {
@@ -665,48 +822,87 @@ HTML_TEMPLATE = """
                 .catch(error => console.error('Error fetching point cloud:', error));
         }
 
-        function toggleView() {
+        function toggleView(targetMode) {
             const streamContainer = document.getElementById('stream-container');
             const pointcloudContainer = document.getElementById('pointcloud-container');
+            const splatContainer = document.getElementById('splat-container');
             const toggleButton = document.getElementById('toggle-view');
+            const toggleSplatButton = document.getElementById('toggle-splat');
             const viewLabel = document.getElementById('view-mode-label');
             const controls3D = document.getElementById('3d-controls');
 
-            if (viewMode === '2d') {
-                // Switch to 3D
-                viewMode = '3d';
-                streamContainer.style.display = 'none';
+            // Clear all intervals
+            if (window.pointCloudInterval) {
+                clearInterval(window.pointCloudInterval);
+                window.pointCloudInterval = null;
+            }
+            if (window.splatInterval) {
+                clearInterval(window.splatInterval);
+                window.splatInterval = null;
+            }
+
+            // Hide all containers
+            streamContainer.style.display = 'none';
+            pointcloudContainer.style.display = 'none';
+            splatContainer.style.display = 'none';
+            controls3D.style.display = 'none';
+
+            // Reset button states
+            toggleButton.classList.remove('active');
+            toggleSplatButton.classList.remove('active');
+
+            // If clicking the same mode, go back to 2D
+            if (viewMode === targetMode) {
+                targetMode = '2d';
+            }
+
+            viewMode = targetMode;
+
+            if (viewMode === '3d') {
+                // Point Cloud mode
                 pointcloudContainer.style.display = 'block';
                 controls3D.style.display = 'block';
-                toggleButton.textContent = '🔄 Switch to 2D';
                 toggleButton.classList.add('active');
+                toggleButton.textContent = '🔄 Back to 2D';
+                toggleSplatButton.textContent = '✨ 3DGS';
                 viewLabel.textContent = '3D Point Cloud View';
 
-                // Initialize 3D if not already done
                 if (!renderer) {
                     init3D();
                 }
-
-                // Update point cloud immediately and then every 500ms
                 updatePointCloud();
-                if (window.pointCloudInterval) {
-                    clearInterval(window.pointCloudInterval);
-                }
                 window.pointCloudInterval = setInterval(updatePointCloud, 500);
-            } else {
-                // Switch to 2D
-                viewMode = '2d';
-                streamContainer.style.display = 'block';
-                pointcloudContainer.style.display = 'none';
-                controls3D.style.display = 'none';
-                toggleButton.textContent = '🔄 Switch to 3D';
-                toggleButton.classList.remove('active');
-                viewLabel.textContent = 'Original Feed | Depth Map';
 
-                // Stop updating point cloud
-                if (window.pointCloudInterval) {
-                    clearInterval(window.pointCloudInterval);
-                }
+            } else if (viewMode === 'splat') {
+                // Gaussian Splat mode (server-side rendering)
+                splatContainer.style.display = 'block';
+                toggleSplatButton.classList.add('active');
+                toggleButton.textContent = '🔄 Switch to 3D';
+                toggleSplatButton.textContent = '✨ Back to 2D';
+                viewLabel.textContent = 'Loading GS Model...';
+
+                // Load GS model if not loaded, then start frame updates
+                (async function() {
+                    if (!gsModelLoaded) {
+                        const loaded = await loadGSModel();
+                        if (!loaded) {
+                            viewLabel.textContent = 'Failed to load GS model';
+                            return;
+                        }
+                    }
+                    viewLabel.textContent = 'Gaussian Splat View (DA3NESTED-GIANT-LARGE)';
+                    // Initial render
+                    updateGSFrame();
+                    // Update every 2 seconds (GS inference is slower)
+                    window.splatInterval = setInterval(updateGSFrame, 2000);
+                })();
+
+            } else {
+                // 2D mode
+                streamContainer.style.display = 'block';
+                toggleButton.textContent = '🔄 Switch to 3D';
+                toggleSplatButton.textContent = '✨ 3DGS';
+                viewLabel.textContent = 'Original Feed | Depth Map';
             }
         }
 
@@ -783,6 +979,37 @@ def gaussian_splat():
         return Response(ply_data, mimetype='application/octet-stream',
                        headers={'Content-Disposition': 'attachment; filename=splat.ply'})
     return jsonify({'error': 'No Gaussian splat data available'}), 404
+
+@app.route('/load_gs_model')
+def load_gs_model():
+    """Load the DA3NESTED-GIANT-LARGE model for true GS rendering"""
+    success = processor.load_gs_model()
+    if success:
+        return jsonify({'status': 'ok', 'message': 'GS model loaded'})
+    return jsonify({'status': 'error', 'message': 'Failed to load GS model'}), 500
+
+@app.route('/gs_frame')
+def gs_frame():
+    """Render a single GS frame using the GIANT model"""
+    if not processor.gs_model_loaded:
+        return jsonify({'error': 'GS model not loaded. Call /load_gs_model first'}), 400
+
+    # Trigger GS rendering
+    gs_image = processor.render_gs_frame()
+    if gs_image is not None:
+        # Convert to JPEG
+        frame_bgr = cv2.cvtColor(gs_image, cv2.COLOR_RGB2BGR)
+        ret, jpeg = cv2.imencode('.jpg', frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        return Response(jpeg.tobytes(), mimetype='image/jpeg')
+    return jsonify({'error': 'GS render failed'}), 500
+
+@app.route('/gs_status')
+def gs_status():
+    """Return GS model status"""
+    return jsonify({
+        'model_loaded': processor.gs_model_loaded,
+        'last_inference_ms': processor.gs_inference_time
+    })
 
 def main():
     parser = argparse.ArgumentParser(

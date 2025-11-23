@@ -11,13 +11,9 @@ import cv2
 import torch
 import numpy as np
 import argparse
-from datetime import datetime
 import time
-from pathlib import Path
 from flask import Flask, Response, render_template_string, jsonify
 import threading
-import json
-import base64
 
 from depth_anything_3.api import DepthAnything3
 
@@ -218,7 +214,7 @@ class DepthStreamProcessor:
             if self.current_frame is not None:
                 # JPEG quality based on mode (lower = faster encoding, higher = better quality)
                 quality = self.mode_config['jpeg_quality']
-                ret, jpeg = cv2.imencode('.jpg', self.current_frame,
+                _, jpeg = cv2.imencode('.jpg', self.current_frame,
                                         [cv2.IMWRITE_JPEG_QUALITY, quality,
                                          cv2.IMWRITE_JPEG_OPTIMIZE, 0])  # No optimization for speed
                 return jpeg.tobytes()
@@ -283,6 +279,70 @@ class DepthStreamProcessor:
         return {
             'positions': positions.tolist(),
             'colors': colors.tolist()
+        }
+
+    def generate_splat_json(self, downsample=4):
+        """Generate gaussian splat data as JSON for client-side rendering
+
+        Args:
+            downsample: Factor to downsample splats (4 = every 4th pixel)
+
+        Returns:
+            dict with 'positions', 'colors', and 'scales' arrays, or None if no data
+        """
+        with self.frame_lock:
+            if self.latest_depth is None or self.latest_rgb is None or self.latest_intrinsics is None:
+                return None
+
+            depth = self.latest_depth.copy()
+            rgb = self.latest_rgb.copy()
+            intrinsics = self.latest_intrinsics.copy()
+
+        # Resize RGB to match depth dimensions
+        h, w = depth.shape
+        if rgb.shape[0] != h or rgb.shape[1] != w:
+            rgb = cv2.resize(rgb, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        # Get camera parameters
+        fx, fy = intrinsics[0, 0], intrinsics[1, 1]
+        cx, cy = intrinsics[0, 2], intrinsics[1, 2]
+
+        # Generate pixel coordinates (downsampled)
+        u_coords = np.arange(0, w, downsample)
+        v_coords = np.arange(0, h, downsample)
+        u_grid, v_grid = np.meshgrid(u_coords, v_coords)
+
+        # Get depth and color values
+        depth_sampled = depth[::downsample, ::downsample]
+        rgb_sampled = rgb[::downsample, ::downsample]
+
+        # Unproject to 3D
+        z = depth_sampled
+        x = (u_grid - cx) * z / fx
+        y = (v_grid - cy) * z / fy
+
+        # Flip axes for correct orientation
+        x = -x
+        y = -y
+
+        # Flatten arrays
+        positions = np.stack([x.ravel(), y.ravel(), z.ravel()], axis=1).astype(np.float32)
+        colors = rgb_sampled.reshape(-1, 3).astype(np.uint8)
+
+        # Filter valid points
+        valid_mask = (z.ravel() > 0) & (z.ravel() < 50)
+        positions = positions[valid_mask]
+        colors = colors[valid_mask]
+
+        # Calculate scales based on depth (further = larger splats)
+        z_valid = z.ravel()[valid_mask]
+        scales = (z_valid * 0.01).astype(np.float32)  # Scale proportional to depth
+        scales = np.clip(scales, 0.01, 0.1)  # Clamp to reasonable range
+
+        return {
+            'positions': positions.tolist(),
+            'colors': colors.tolist(),
+            'scales': scales.tolist()
         }
 
     def generate_gaussian_splat(self, downsample=4):
@@ -430,8 +490,12 @@ end_header
             print(f"❌ Failed to load GS model: {e}")
             return False
 
-    def render_gs_frame(self):
-        """Run GS inference and render using gsplat"""
+    def render_gs_frame(self, trj_mode="wander"):
+        """Run GS inference and render using gsplat
+
+        Args:
+            trj_mode: Trajectory mode - 'wander' or 'dolly_zoom' (default: wander)
+        """
         if not self.gs_model_loaded:
             return None
 
@@ -470,14 +534,14 @@ end_header
             if prediction.is_metric and prediction.scale_factor is not None:
                 extrinsics[:, :, :3, 3] /= prediction.scale_factor
 
-            # Render using the chunk renderer with "original" trajectory (no interpolation)
-            rendered_color, rendered_depth = run_renderer_in_chunk_w_trj_mode(
+            # Render using the chunk renderer with specified trajectory mode
+            rendered_color, _ = run_renderer_in_chunk_w_trj_mode(
                 gaussians=gaussians,
                 extrinsics=extrinsics,
                 intrinsics=intrinsics,  # unnormalized intrinsics
                 image_shape=(h, w),
                 chunk_size=1,
-                trj_mode="original",
+                trj_mode=trj_mode,  # 'wander' or 'dolly_zoom' for n_views=1
                 use_sh=True,
                 enable_tqdm=False
             )
@@ -514,7 +578,7 @@ end_header
             if self.latest_gs_frame is not None:
                 # Convert RGB to BGR for cv2.imencode
                 frame_bgr = cv2.cvtColor(self.latest_gs_frame, cv2.COLOR_RGB2BGR)
-                ret, jpeg = cv2.imencode('.jpg', frame_bgr,
+                _, jpeg = cv2.imencode('.jpg', frame_bgr,
                                         [cv2.IMWRITE_JPEG_QUALITY, 85])
                 return jpeg.tobytes()
         return None
@@ -561,7 +625,7 @@ HTML_TEMPLATE = """
             border: 2px solid #4CAF50;
             border-radius: 8px;
         }
-        #pointcloud-container, #splat-container {
+        #pointcloud-container {
             width: 100%;
             max-width: 1280px;
             height: 720px;
@@ -570,8 +634,44 @@ HTML_TEMPLATE = """
             border-radius: 8px;
             display: none;
         }
-        #splat-container {
-            border-color: #FF9800;
+        #gs-container {
+            width: 100%;
+            max-width: 1280px;
+            margin: 0 auto;
+        }
+        #server-splat-container {
+            width: 100%;
+            min-height: 480px;
+            border: 2px solid #FF9800;
+            border-radius: 8px;
+            background: #000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        #server-splat-container img {
+            max-width: 100%;
+            max-height: 720px;
+            object-fit: contain;
+            border: none;
+        }
+        #client-gs-container {
+            width: 100%;
+            max-width: 1280px;
+            margin: 0 auto;
+        }
+        #client-splat-container {
+            width: 100%;
+            height: 720px;
+            border: 2px solid #4CAF50;
+            border-radius: 8px;
+            background: #000;
+        }
+        .splat-stats {
+            font-size: 12px;
+            color: #888;
+            margin-top: 5px;
+            text-align: center;
         }
         .controls {
             margin-top: 20px;
@@ -599,6 +699,14 @@ HTML_TEMPLATE = """
             border-radius: 5px;
             display: inline-block;
         }
+        .loading-overlay {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #FF9800;
+            font-size: 14px;
+        }
     </style>
 </head>
 <body>
@@ -615,13 +723,25 @@ HTML_TEMPLATE = """
     </div>
 
     <div id="pointcloud-container"></div>
-    <div id="splat-container">
-        <img id="gs-image" alt="Loading Gaussian Splat..." style="width:100%; height:100%; object-fit:contain;">
+
+    <!-- Server-side 3DGS (default) -->
+    <div id="gs-container" style="display: none;">
+        <div id="server-splat-container">
+            <img id="gs-image" alt="Loading..." style="display:none; max-width:100%; height:auto;">
+            <div class="loading-overlay" id="server-loading">Loading GIANT model...</div>
+        </div>
+        <div class="splat-stats" id="server-stats">Model: Loading... | Inference: --ms</div>
+    </div>
+
+    <!-- Client-side 3DGS (optional) -->
+    <div id="client-gs-container" style="display: none;">
+        <div id="client-splat-container"></div>
+        <div class="splat-stats" id="client-stats">Points: -- | FPS: --</div>
     </div>
 
     <div class="controls">
         <button id="toggle-view" onclick="toggleView('3d')">🔄 Switch to 3D</button>
-        <button id="toggle-splat" onclick="toggleView('splat')">✨ 3DGS</button>
+        <button id="toggle-splat" onclick="toggleView('gs')">✨ 3DGS View</button>
         <button onclick="location.reload()">🔄 Refresh</button>
         <button onclick="window.open('{{ url_for('snapshot') }}', '_blank')">📸 Snapshot</button>
     </div>
@@ -634,111 +754,264 @@ HTML_TEMPLATE = """
         <button onclick="resetView()">🎯 Reset View</button>
     </div>
 
+    <div class="controls" id="gs-controls" style="display: none;">
+        <button id="toggle-gs-source" onclick="toggleGSSource()">🔄 Show Client-Side</button>
+        <button onclick="setTrjMode('wander')">🚶 Wander</button>
+        <button onclick="setTrjMode('dolly_zoom')">🎬 Dolly Zoom</button>
+    </div>
+
     <div class="info" style="margin-top: 20px;">
         <small>Running on Jetson AGX | Model: DA3-SMALL</small>
     </div>
 
     <script>
+        // === Point Cloud Viewer (existing) ===
         let scene, camera, renderer, points, controls;
-        let viewMode = '2d'; // '2d', '3d', or 'splat'
+        let viewMode = '2d'; // '2d', '3d', 'gs', or 'client-gs'
         let autoRotate = false;
 
+        // === Client-side Gaussian Splat Viewer ===
+        let clientScene, clientCamera, clientRenderer, clientControls, clientSplats;
+        let clientInitialized = false;
+        let clientFPS = 0;
+        let clientFrameCount = 0;
+        let clientLastFPSTime = Date.now();
+
+        // === Server-side GS state ===
+        let gsModelLoaded = false;
+        let gsLoading = false;
+        let gsSource = 'server'; // 'server' or 'client'
+        let currentTrjMode = 'wander'; // 'wander' or 'dolly_zoom'
+
+        // Initialize point cloud viewer
         function init3D() {
             const container = document.getElementById('pointcloud-container');
-
-            // Scene
             scene = new THREE.Scene();
             scene.background = new THREE.Color(0x1a1a1a);
 
-            // Camera
-            camera = new THREE.PerspectiveCamera(
-                75,
-                container.clientWidth / container.clientHeight,
-                0.1,
-                1000
-            );
-            // Camera slightly back from origin, looking through the lens into the scene
+            camera = new THREE.PerspectiveCamera(75, container.clientWidth / container.clientHeight, 0.1, 1000);
             camera.position.set(0, 0, -1);
 
-            // Renderer
             renderer = new THREE.WebGLRenderer({ antialias: true });
             renderer.setSize(container.clientWidth, container.clientHeight);
             container.appendChild(renderer.domElement);
 
-            // Controls - no rotation limits
             controls = new THREE.OrbitControls(camera, renderer.domElement);
             controls.enableDamping = true;
             controls.dampingFactor = 0.05;
-            controls.screenSpacePanning = false;
-            controls.minDistance = 0.1;  // Allow getting close to origin
+            controls.minDistance = 0.1;
             controls.maxDistance = 50;
-            controls.autoRotate = false;
-            controls.autoRotateSpeed = 2.0;
-            controls.enableRotate = true;
-            // Look into the scene (positive Z is depth)
             controls.target.set(0, 0, 5);
 
-            // Add axes helper
             const axesHelper = new THREE.AxesHelper(5);
             scene.add(axesHelper);
-
-            // Add grid helper for reference
             const gridHelper = new THREE.GridHelper(10, 10, 0x444444, 0x222222);
             scene.add(gridHelper);
 
-            // Add ambient light
-            const ambientLight = new THREE.AmbientLight(0xffffff, 0.8);
-            scene.add(ambientLight);
-
-            // Start animation loop
             animate();
         }
 
-        let gsModelLoaded = false;
-        let gsLoading = false;
+        // Initialize client-side gaussian splat viewer
+        function initClientSplat() {
+            if (clientInitialized) return;
 
-        async function loadGSModel() {
+            const container = document.getElementById('client-splat-container');
+            clientScene = new THREE.Scene();
+            clientScene.background = new THREE.Color(0x000000);
+
+            clientCamera = new THREE.PerspectiveCamera(75, container.clientWidth / container.clientHeight, 0.1, 1000);
+            clientCamera.position.set(0, 0, -1);
+
+            clientRenderer = new THREE.WebGLRenderer({ antialias: true });
+            clientRenderer.setSize(container.clientWidth, container.clientHeight);
+            container.appendChild(clientRenderer.domElement);
+
+            clientControls = new THREE.OrbitControls(clientCamera, clientRenderer.domElement);
+            clientControls.enableDamping = true;
+            clientControls.dampingFactor = 0.05;
+            clientControls.minDistance = 0.1;
+            clientControls.maxDistance = 50;
+            clientControls.target.set(0, 0, 5);
+
+            // Add grid for reference
+            const gridHelper = new THREE.GridHelper(10, 10, 0x333333, 0x222222);
+            clientScene.add(gridHelper);
+
+            clientInitialized = true;
+            animateClientSplat();
+        }
+
+        function animateClientSplat() {
+            if (viewMode !== 'splat') return;
+            requestAnimationFrame(animateClientSplat);
+            clientControls.update();
+            clientRenderer.render(clientScene, clientCamera);
+
+            // Update FPS counter
+            clientFrameCount++;
+            const now = Date.now();
+            if (now - clientLastFPSTime >= 1000) {
+                clientFPS = clientFrameCount;
+                clientFrameCount = 0;
+                clientLastFPSTime = now;
+            }
+        }
+
+        // Fetch and render gaussian splats on client side
+        function updateClientSplat() {
+            if (viewMode !== 'splat') return;
+
+            fetch('/splat_data')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.error) {
+                        console.error(data.error);
+                        return;
+                    }
+
+                    // Remove old splats
+                    if (clientSplats) {
+                        clientScene.remove(clientSplats);
+                        clientSplats.geometry.dispose();
+                        clientSplats.material.dispose();
+                    }
+
+                    const numPoints = data.positions.length;
+
+                    // Create geometry with gaussian splat rendering (billboard quads)
+                    const geometry = new THREE.BufferGeometry();
+                    const positions = new Float32Array(data.positions.flat());
+                    const colors = new Float32Array(data.colors.flat().map(c => c / 255.0));
+                    const scales = new Float32Array(data.scales.flat());
+
+                    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+                    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+                    // Use point cloud with variable size based on scale
+                    const material = new THREE.PointsMaterial({
+                        size: 0.03,
+                        vertexColors: true,
+                        sizeAttenuation: true,
+                        transparent: true,
+                        opacity: 0.9,
+                        blending: THREE.NormalBlending
+                    });
+
+                    clientSplats = new THREE.Points(geometry, material);
+                    clientScene.add(clientSplats);
+
+                    // Center the splats
+                    geometry.computeBoundingBox();
+                    const center = new THREE.Vector3();
+                    geometry.boundingBox.getCenter(center);
+                    clientSplats.position.sub(center);
+
+                    // Update stats
+                    document.getElementById('client-stats').textContent =
+                        `Points: ${numPoints.toLocaleString()} | FPS: ${clientFPS}`;
+                })
+                .catch(error => console.error('Error fetching splat data:', error));
+        }
+
+        // Load server-side GIANT model
+        async function loadServerGS() {
             if (gsModelLoaded || gsLoading) return gsModelLoaded;
             gsLoading = true;
 
-            document.getElementById('view-mode-label').textContent = 'Loading GS Model (DA3NESTED-GIANT-LARGE)...';
+            document.getElementById('server-loading').textContent = 'Loading GIANT model...';
+            document.getElementById('server-stats').textContent = 'Model: Loading...';
 
             try {
                 const response = await fetch('/load_gs_model');
                 const data = await response.json();
                 if (data.status === 'ok') {
                     gsModelLoaded = true;
+                    document.getElementById('server-loading').style.display = 'none';
+                    document.getElementById('gs-image').style.display = 'block';
+                    document.getElementById('server-stats').textContent = 'Model: Loaded | Inference: --ms';
                     console.log('GS model loaded successfully');
+                    // Start fetching frames
+                    updateServerGS();
+                    window.serverGSInterval = setInterval(updateServerGS, 2000);
                 } else {
-                    console.error('Failed to load GS model:', data.message);
+                    document.getElementById('server-loading').textContent = 'Failed: ' + data.message;
+                    document.getElementById('server-stats').textContent = 'Model: Failed to load';
                 }
             } catch (error) {
                 console.error('Error loading GS model:', error);
+                document.getElementById('server-loading').textContent = 'Error loading model';
             }
 
             gsLoading = false;
             return gsModelLoaded;
         }
 
-        function updateGSFrame() {
-            if (viewMode !== 'splat' || !gsModelLoaded) return;
+        // Update server-side GS frame
+        function updateServerGS() {
+            if ((viewMode !== 'gs' && viewMode !== 'splat') || !gsModelLoaded) return;
 
-            // Fetch GS rendered frame from server
             const gsImage = document.getElementById('gs-image');
             if (gsImage) {
-                // Add timestamp to prevent caching
-                gsImage.src = '/gs_frame?' + new Date().getTime();
+                // Use fetch to explicitly request the image with trj_mode parameter
+                fetch('/gs_frame?trj_mode=' + currentTrjMode + '&t=' + new Date().getTime())
+                    .then(response => {
+                        if (!response.ok) {
+                            throw new Error('GS frame request failed: ' + response.status);
+                        }
+                        return response.blob();
+                    })
+                    .then(blob => {
+                        const url = URL.createObjectURL(blob);
+                        // Revoke old URL to prevent memory leak
+                        if (gsImage.dataset.blobUrl) {
+                            URL.revokeObjectURL(gsImage.dataset.blobUrl);
+                        }
+                        gsImage.dataset.blobUrl = url;
+                        gsImage.src = url;
+                        gsImage.style.display = 'block';
+                    })
+                    .catch(error => {
+                        console.error('Error fetching GS frame:', error);
+                        document.getElementById('server-stats').textContent =
+                            `Model: Loaded | Error: ${error.message}`;
+                    });
+            }
+
+            // Fetch status for timing info
+            fetch('/gs_status')
+                .then(response => response.json())
+                .then(data => {
+                    if (data.last_inference_ms > 0) {
+                        document.getElementById('server-stats').textContent =
+                            `Model: Loaded | Inference: ${data.last_inference_ms.toFixed(0)}ms`;
+                    }
+                })
+                .catch(() => {});
+        }
+
+        // Sync cameras between client-side viewer and point cloud viewer
+        function syncCameras() {
+            if (clientCamera && camera) {
+                clientCamera.position.copy(camera.position);
+                clientCamera.rotation.copy(camera.rotation);
+                clientControls.target.copy(controls.target);
+                clientControls.update();
+            }
+        }
+
+        // Reset splat view
+        function resetSplatView() {
+            if (clientCamera && clientControls) {
+                clientCamera.position.set(0, 0, -1);
+                clientControls.target.set(0, 0, 5);
+                clientControls.update();
             }
         }
 
         function setView(viewType) {
             if (!camera || !controls) return;
-
-            // Preset camera positions for different views
-            // 'front' = camera-through-lens view
             switch(viewType) {
                 case 'front':
-                    // Camera slightly back, looking through the lens
                     camera.position.set(0, 0, -1);
                     controls.target.set(0, 0, 5);
                     break;
@@ -756,7 +1029,6 @@ HTML_TEMPLATE = """
 
         function resetView() {
             if (!camera || !controls) return;
-            // Camera slightly back from origin, looking through the lens into the scene
             camera.position.set(0, 0, -1);
             controls.target.set(0, 0, 5);
             controls.update();
@@ -787,33 +1059,26 @@ HTML_TEMPLATE = """
                         return;
                     }
 
-                    // Remove old points
                     if (points) {
                         scene.remove(points);
                     }
 
-                    // Create geometry
                     const geometry = new THREE.BufferGeometry();
-
-                    // Convert positions and colors to Float32Array
                     const positions = new Float32Array(data.positions.flat());
                     const colors = new Float32Array(data.colors.flat().map(c => c / 255.0));
 
                     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
                     geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
-                    // Create material
                     const material = new THREE.PointsMaterial({
                         size: 0.05,
                         vertexColors: true,
                         sizeAttenuation: true
                     });
 
-                    // Create points
                     points = new THREE.Points(geometry, material);
                     scene.add(points);
 
-                    // Center the point cloud
                     geometry.computeBoundingBox();
                     const center = new THREE.Vector3();
                     geometry.boundingBox.getCenter(center);
@@ -825,27 +1090,35 @@ HTML_TEMPLATE = """
         function toggleView(targetMode) {
             const streamContainer = document.getElementById('stream-container');
             const pointcloudContainer = document.getElementById('pointcloud-container');
-            const splatContainer = document.getElementById('splat-container');
+            const gsContainer = document.getElementById('gs-container');
+            const clientGsContainer = document.getElementById('client-gs-container');
             const toggleButton = document.getElementById('toggle-view');
             const toggleSplatButton = document.getElementById('toggle-splat');
             const viewLabel = document.getElementById('view-mode-label');
             const controls3D = document.getElementById('3d-controls');
+            const gsControls = document.getElementById('gs-controls');
 
             // Clear all intervals
             if (window.pointCloudInterval) {
                 clearInterval(window.pointCloudInterval);
                 window.pointCloudInterval = null;
             }
-            if (window.splatInterval) {
-                clearInterval(window.splatInterval);
-                window.splatInterval = null;
+            if (window.clientSplatInterval) {
+                clearInterval(window.clientSplatInterval);
+                window.clientSplatInterval = null;
+            }
+            if (window.serverGSInterval) {
+                clearInterval(window.serverGSInterval);
+                window.serverGSInterval = null;
             }
 
             // Hide all containers
             streamContainer.style.display = 'none';
             pointcloudContainer.style.display = 'none';
-            splatContainer.style.display = 'none';
+            gsContainer.style.display = 'none';
+            clientGsContainer.style.display = 'none';
             controls3D.style.display = 'none';
+            gsControls.style.display = 'none';
 
             // Reset button states
             toggleButton.classList.remove('active');
@@ -864,7 +1137,7 @@ HTML_TEMPLATE = """
                 controls3D.style.display = 'block';
                 toggleButton.classList.add('active');
                 toggleButton.textContent = '🔄 Back to 2D';
-                toggleSplatButton.textContent = '✨ 3DGS';
+                toggleSplatButton.textContent = '✨ 3DGS View';
                 viewLabel.textContent = '3D Point Cloud View';
 
                 if (!renderer) {
@@ -873,36 +1146,65 @@ HTML_TEMPLATE = """
                 updatePointCloud();
                 window.pointCloudInterval = setInterval(updatePointCloud, 500);
 
-            } else if (viewMode === 'splat') {
-                // Gaussian Splat mode (server-side rendering)
-                splatContainer.style.display = 'block';
+            } else if (viewMode === 'gs') {
+                // Server-side 3DGS mode (default)
+                gsContainer.style.display = 'block';
+                gsControls.style.display = 'block';
                 toggleSplatButton.classList.add('active');
                 toggleButton.textContent = '🔄 Switch to 3D';
                 toggleSplatButton.textContent = '✨ Back to 2D';
-                viewLabel.textContent = 'Loading GS Model...';
+                viewLabel.textContent = '3DGS View (DA3NESTED-GIANT-LARGE)';
+                gsSource = 'server';
+                document.getElementById('toggle-gs-source').textContent = '🔄 Show Client-Side';
 
-                // Load GS model if not loaded, then start frame updates
-                (async function() {
-                    if (!gsModelLoaded) {
-                        const loaded = await loadGSModel();
-                        if (!loaded) {
-                            viewLabel.textContent = 'Failed to load GS model';
-                            return;
-                        }
-                    }
-                    viewLabel.textContent = 'Gaussian Splat View (DA3NESTED-GIANT-LARGE)';
-                    // Initial render
-                    updateGSFrame();
-                    // Update every 2 seconds (GS inference is slower)
-                    window.splatInterval = setInterval(updateGSFrame, 2000);
-                })();
+                // Auto-load GIANT model and start updates
+                loadServerGS().then(() => {
+                    updateServerGS();
+                    window.serverGSInterval = setInterval(updateServerGS, 2000);
+                });
+
+            } else if (viewMode === 'client-gs') {
+                // Client-side 3DGS mode
+                clientGsContainer.style.display = 'block';
+                gsControls.style.display = 'block';
+                toggleSplatButton.classList.add('active');
+                toggleButton.textContent = '🔄 Switch to 3D';
+                toggleSplatButton.textContent = '✨ Back to 2D';
+                viewLabel.textContent = '3DGS View (Client-Side Procedural)';
+                gsSource = 'client';
+                document.getElementById('toggle-gs-source').textContent = '🔄 Show Server-Side';
+
+                // Initialize client-side splat viewer
+                initClientSplat();
+                updateClientSplat();
+                window.clientSplatInterval = setInterval(updateClientSplat, 500);
+                animateClientSplat();
 
             } else {
                 // 2D mode
                 streamContainer.style.display = 'block';
                 toggleButton.textContent = '🔄 Switch to 3D';
-                toggleSplatButton.textContent = '✨ 3DGS';
+                toggleSplatButton.textContent = '✨ 3DGS View';
                 viewLabel.textContent = 'Original Feed | Depth Map';
+            }
+        }
+
+        // Toggle between server-side and client-side GS
+        function toggleGSSource() {
+            if (gsSource === 'server') {
+                toggleView('client-gs');
+            } else {
+                toggleView('gs');
+            }
+        }
+
+        // Set trajectory mode for server-side GS
+        function setTrjMode(mode) {
+            currentTrjMode = mode;
+            console.log('Set trj_mode to:', mode);
+            // Trigger immediate update with new mode
+            if (gsModelLoaded) {
+                updateServerGS();
             }
         }
 
@@ -913,6 +1215,12 @@ HTML_TEMPLATE = """
                 camera.aspect = container.clientWidth / container.clientHeight;
                 camera.updateProjectionMatrix();
                 renderer.setSize(container.clientWidth, container.clientHeight);
+            }
+            if (clientRenderer && viewMode === 'splat') {
+                const container = document.getElementById('client-splat-container');
+                clientCamera.aspect = container.clientWidth / container.clientHeight;
+                clientCamera.updateProjectionMatrix();
+                clientRenderer.setSize(container.clientWidth, container.clientHeight);
             }
         });
     </script>
@@ -969,6 +1277,16 @@ def pointcloud():
         return jsonify(pc_data)
     return jsonify({'error': 'No point cloud data available'}), 404
 
+@app.route('/splat_data')
+def splat_data():
+    """Return gaussian splat data as JSON for client-side rendering"""
+    from flask import request
+    downsample = int(request.args.get('downsample', 4))  # Default: 4 for faster updates
+    splat_json = processor.generate_splat_json(downsample=downsample)
+    if splat_json is not None:
+        return jsonify(splat_json)
+    return jsonify({'error': 'No splat data available'}), 404
+
 @app.route('/gaussian_splat.ply')
 def gaussian_splat():
     """Return current Gaussian splat data as PLY file"""
@@ -991,15 +1309,21 @@ def load_gs_model():
 @app.route('/gs_frame')
 def gs_frame():
     """Render a single GS frame using the GIANT model"""
+    from flask import request
     if not processor.gs_model_loaded:
         return jsonify({'error': 'GS model not loaded. Call /load_gs_model first'}), 400
 
+    # Get trj_mode parameter (default: wander)
+    trj_mode = request.args.get('trj_mode', 'wander')
+    if trj_mode not in ['wander', 'dolly_zoom']:
+        trj_mode = 'wander'
+
     # Trigger GS rendering
-    gs_image = processor.render_gs_frame()
+    gs_image = processor.render_gs_frame(trj_mode=trj_mode)
     if gs_image is not None:
         # Convert to JPEG
         frame_bgr = cv2.cvtColor(gs_image, cv2.COLOR_RGB2BGR)
-        ret, jpeg = cv2.imencode('.jpg', frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        _, jpeg = cv2.imencode('.jpg', frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
         return Response(jpeg.tobytes(), mimetype='image/jpeg')
     return jsonify({'error': 'GS render failed'}), 500
 

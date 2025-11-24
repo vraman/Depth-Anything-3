@@ -55,10 +55,18 @@ class DepthStreamProcessor:
         self.gs_inference_time = 0
         self.frame_lock = threading.Lock()
         self.gs_lock = threading.Lock()
+        self.cap_lock = threading.Lock()  # Lock for thread-safe camera access
         self.input_scale = input_scale  # Scale factor for input resolution (1.0=original, 2.0=double, etc.)
         self.enable_gs = enable_gs
         self.gs_model = None
         self.gs_model_loaded = False
+
+        # Pipelined GIANT inference state
+        self.gs_pipeline_running = False
+        self.gs_pipeline_thread = None
+        self.latest_splat_data = None  # Cached .splat binary data
+        self.latest_splat_lock = threading.Lock()
+        self.gs_pipeline_interval = 1.0  # Seconds between GIANT inference runs
 
         # Load mode configuration
         if mode not in self.MODES:
@@ -124,12 +132,15 @@ class DepthStreamProcessor:
                 # Buffer flushing based on mode configuration
                 # More frames = lower latency but lower FPS
                 flush_frames = self.mode_config['buffer_flush_frames']
-                for _ in range(flush_frames):
-                    if not self.cap.grab():
-                        break
 
-                # Retrieve and decode the latest frame
-                ret, frame = self.cap.retrieve()
+                # Thread-safe camera access
+                with self.cap_lock:
+                    for _ in range(flush_frames):
+                        if not self.cap.grab():
+                            break
+
+                    # Retrieve and decode the latest frame
+                    ret, frame = self.cap.retrieve()
 
                 if not ret or frame is None:
                     print("⚠️ Reconnecting...")
@@ -485,10 +496,124 @@ end_header
             self.gs_model.eval()
             self.gs_model_loaded = True
             print("✅ GS model loaded!")
+
+            # Start the background pipeline thread for continuous GIANT inference
+            self.start_gs_pipeline()
+
             return True
         except Exception as e:
             print(f"❌ Failed to load GS model: {e}")
             return False
+
+    def start_gs_pipeline(self):
+        """Start background thread for continuous GIANT inference"""
+        if self.gs_pipeline_running:
+            return
+
+        self.gs_pipeline_running = True
+        self.gs_pipeline_thread = threading.Thread(target=self._gs_pipeline_loop, daemon=True)
+        self.gs_pipeline_thread.start()
+        print("🚀 Started GIANT pipeline thread for continuous inference")
+
+    def stop_gs_pipeline(self):
+        """Stop the background GIANT inference thread"""
+        self.gs_pipeline_running = False
+        if self.gs_pipeline_thread:
+            self.gs_pipeline_thread.join(timeout=5)
+            self.gs_pipeline_thread = None
+
+    def _gs_pipeline_loop(self):
+        """Background loop that continuously runs GIANT inference and caches results"""
+        import struct
+
+        while self.gs_pipeline_running and self.gs_model_loaded:
+            try:
+                # Capture fresh frame
+                frame_rgb = self.capture_fresh_frame()
+                if frame_rgb is None:
+                    time.sleep(0.1)
+                    continue
+
+                start_time = time.time()
+
+                # Run GIANT inference
+                with torch.no_grad():
+                    prediction = self.gs_model.inference(
+                        [frame_rgb],
+                        infer_gs=True,
+                        process_res=504
+                    )
+
+                if prediction.gaussians is None:
+                    time.sleep(0.1)
+                    continue
+
+                gaussians = prediction.gaussians
+
+                # Extract gaussian parameters (batch=0)
+                means = gaussians.means[0].cpu().numpy()  # (N, 3)
+                scales = gaussians.scales[0].cpu().numpy()  # (N, 3)
+                rotations = gaussians.rotations[0].cpu().numpy()  # (N, 4) wxyz
+                harmonics = gaussians.harmonics[0].cpu().numpy()  # (N, 3, d_sh)
+                opacities = gaussians.opacities[0].cpu().numpy()  # (N,)
+
+                n_gaussians = means.shape[0]
+
+                # Filter out low-opacity gaussians
+                opacity_threshold = 0.05
+                valid_mask = opacities > opacity_threshold
+
+                means = means[valid_mask]
+                scales = scales[valid_mask]
+                rotations = rotations[valid_mask]
+                harmonics = harmonics[valid_mask]
+                opacities = opacities[valid_mask]
+
+                n_gaussians_filtered = means.shape[0]
+
+                # Convert SH DC band to RGB color
+                C0 = 0.28209479177387814
+                sh_dc = harmonics[:, :, 0]
+                colors = np.clip((0.5 + C0 * sh_dc) * 255, 0, 255).astype(np.uint8)
+                alphas = np.clip(opacities * 255, 0, 255).astype(np.uint8)
+
+                # Apply minimum scale threshold
+                min_scale = 0.001
+                actual_scales = np.maximum(scales, min_scale).astype(np.float32)
+
+                # Normalize quaternions
+                rot_normalized = (rotations * 127.0).clip(-128, 127).astype(np.int8)
+
+                # Build .splat binary data
+                buffer = bytearray(n_gaussians_filtered * 32)
+
+                for i in range(n_gaussians_filtered):
+                    offset = i * 32
+                    struct.pack_into('fff', buffer, offset, means[i, 0], means[i, 1], means[i, 2])
+                    struct.pack_into('fff', buffer, offset + 12, actual_scales[i, 0], actual_scales[i, 1], actual_scales[i, 2])
+                    buffer[offset + 24] = colors[i, 0]
+                    buffer[offset + 25] = colors[i, 1]
+                    buffer[offset + 26] = colors[i, 2]
+                    buffer[offset + 27] = alphas[i]
+                    struct.pack_into('bbbb', buffer, offset + 28,
+                                    rot_normalized[i, 0], rot_normalized[i, 1],
+                                    rot_normalized[i, 2], rot_normalized[i, 3])
+
+                # Cache the result
+                with self.latest_splat_lock:
+                    self.latest_splat_data = bytes(buffer)
+
+                inference_time = (time.time() - start_time) * 1000
+                print(f"🔄 Pipeline: {n_gaussians_filtered}/{n_gaussians} gaussians in {inference_time:.0f}ms")
+
+                # Small sleep to prevent 100% CPU usage
+                time.sleep(0.1)
+
+            except Exception as e:
+                print(f"❌ Pipeline error: {e}")
+                import traceback
+                traceback.print_exc()
+                time.sleep(1)
 
     def render_gs_frame(self, trj_mode="wander"):
         """Run GS inference and render using gsplat
@@ -583,6 +708,34 @@ end_header
                 return jpeg.tobytes()
         return None
 
+    def capture_fresh_frame(self):
+        """Capture the absolute latest frame by flushing RTSP buffer
+
+        This ensures we get the most recent frame, not a buffered one.
+        Critical for reducing latency when GIANT model blocks the capture thread.
+        """
+        if not hasattr(self, 'cap') or not self.cap.isOpened():
+            return None
+
+        # Thread-safe camera access - prevents race condition with capture thread
+        with self.cap_lock:
+            # Aggressively flush buffer to get the freshest frame
+            # Flush more frames than normal to account for accumulated buffering
+            flush_count = 30  # Flush up to 1 second of 30fps video
+            for _ in range(flush_count):
+                if not self.cap.grab():
+                    break
+
+            # Retrieve the latest frame
+            ret, frame = self.cap.retrieve()
+            if not ret or frame is None:
+                return None
+
+            # Convert to RGB
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+        return frame_rgb
+
     def export_gaussians_splat(self):
         """Export gaussians in .splat format for WebGL rendering
 
@@ -595,10 +748,11 @@ end_header
         if not self.gs_model_loaded:
             return None
 
-        with self.frame_lock:
-            if self.latest_rgb is None:
-                return None
-            frame_rgb = self.latest_rgb.copy()
+        # Capture a fresh frame directly from camera, bypassing the buffered latest_rgb
+        # This prevents using stale frames when GPU contention blocks the capture thread
+        frame_rgb = self.capture_fresh_frame()
+        if frame_rgb is None:
+            return None
 
         try:
             import struct
@@ -690,10 +844,10 @@ end_header
         if not self.gs_model_loaded:
             return None
 
-        with self.frame_lock:
-            if self.latest_rgb is None:
-                return None
-            frame_rgb = self.latest_rgb.copy()
+        # Capture a fresh frame directly from camera, bypassing the buffered latest_rgb
+        frame_rgb = self.capture_fresh_frame()
+        if frame_rgb is None:
+            return None
 
         try:
             # Run inference with GS enabled
@@ -1696,10 +1850,23 @@ def gs_status():
 
 @app.route('/gs_splat')
 def gs_splat():
-    """Export gaussians in .splat format for client-side WebGL rendering"""
+    """Export gaussians in .splat format for client-side WebGL rendering
+
+    Uses cached data from the background pipeline for instant response.
+    Falls back to synchronous export if no cached data available.
+    """
     if not processor.gs_model_loaded:
         return jsonify({'error': 'GS model not loaded'}), 400
 
+    # First try to get cached data from the pipeline (instant response)
+    with processor.latest_splat_lock:
+        cached_data = processor.latest_splat_data
+
+    if cached_data is not None:
+        return Response(cached_data, mimetype='application/octet-stream',
+                       headers={'Content-Disposition': 'attachment; filename=scene.splat'})
+
+    # Fallback to synchronous export if pipeline hasn't produced data yet
     splat_data = processor.export_gaussians_splat()
     if splat_data is not None:
         return Response(splat_data, mimetype='application/octet-stream',

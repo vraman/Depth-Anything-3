@@ -65,8 +65,10 @@ class DepthStreamProcessor:
         self.gs_pipeline_running = False
         self.gs_pipeline_thread = None
         self.latest_splat_data = None  # Cached .splat binary data
+        self.latest_prediction = None  # Cached full prediction for stationary view
         self.latest_splat_lock = threading.Lock()
         self.gs_pipeline_interval = 1.0  # Seconds between GIANT inference runs
+        self.gs_model_lock = threading.Lock()  # Lock to prevent concurrent GIANT inference
 
         # Load mode configuration
         if mode not in self.MODES:
@@ -494,8 +496,47 @@ end_header
             self.gs_model = DepthAnything3.from_pretrained(gs_model_name)
             self.gs_model = self.gs_model.to(device=self.device)
             self.gs_model.eval()
-            self.gs_model_loaded = True
             print("✅ GS model loaded!")
+
+            # Warmup inference to trigger CUDA compilation (avoids 20s delay on first real inference)
+            # This is optional - if it fails, we still start the pipeline
+            try:
+                print("🔥 Warming up GIANT model (CUDA compilation)...")
+                frame_rgb = self.capture_fresh_frame()
+                if frame_rgb is not None:
+                    with torch.no_grad():
+                        prediction = self.gs_model.inference([frame_rgb], infer_gs=True, process_res=756)
+                    # Cache warmup prediction so pipeline can use it immediately
+                    if prediction.gaussians is not None:
+                        self.latest_prediction = prediction
+                    print("✅ GIANT warmup complete!")
+
+                    # Also warmup the gsplat renderer to compile those CUDA kernels
+                    print("🔥 Warming up gsplat renderer...")
+                    from depth_anything_3.model.utils.gs_renderer import run_renderer_in_chunk_w_trj_mode
+                    gaussians = prediction.gaussians
+                    h, w = prediction.depth.shape[-2:]
+                    extrinsics = torch.from_numpy(prediction.extrinsics).unsqueeze(0).to(self.device).float()
+                    intrinsics = torch.from_numpy(prediction.intrinsics).unsqueeze(0).to(self.device).float()
+                    if prediction.is_metric and prediction.scale_factor is not None:
+                        extrinsics[:, :, :3, 3] /= prediction.scale_factor
+                    _ = run_renderer_in_chunk_w_trj_mode(
+                        gaussians=gaussians,
+                        extrinsics=extrinsics,
+                        intrinsics=intrinsics,
+                        image_shape=(h, w),
+                        chunk_size=1,
+                        trj_mode='wander',
+                        use_sh=True,
+                        enable_tqdm=False
+                    )
+                    print("✅ gsplat renderer warmup complete!")
+            except Exception as warmup_error:
+                print(f"⚠️ Warmup failed (non-fatal): {warmup_error}")
+                # Continue anyway - first real inference will be slower but should work
+
+            # Mark as loaded and start the pipeline
+            self.gs_model_loaded = True
 
             # Start the background pipeline thread for continuous GIANT inference
             self.start_gs_pipeline()
@@ -536,17 +577,23 @@ end_header
 
                 start_time = time.time()
 
-                # Run GIANT inference
-                with torch.no_grad():
-                    prediction = self.gs_model.inference(
-                        [frame_rgb],
-                        infer_gs=True,
-                        process_res=504
-                    )
+                # Run GIANT inference (with lock to prevent concurrent access)
+                # Higher process_res = more detail but slower inference
+                with self.gs_model_lock:
+                    with torch.no_grad():
+                        prediction = self.gs_model.inference(
+                            [frame_rgb],
+                            infer_gs=True,
+                            process_res=756
+                        )
 
                 if prediction.gaussians is None:
                     time.sleep(0.1)
                     continue
+
+                # Cache the full prediction for stationary view rendering
+                with self.latest_splat_lock:
+                    self.latest_prediction = prediction
 
                 gaussians = prediction.gaussians
 
@@ -616,7 +663,7 @@ end_header
                 time.sleep(1)
 
     def render_gs_frame(self, trj_mode="wander"):
-        """Run GS inference and render using gsplat
+        """Render GS frame using cached prediction from pipeline (no separate inference)
 
         Args:
             trj_mode: Trajectory mode - 'wander' or 'dolly_zoom' (default: wander)
@@ -624,26 +671,21 @@ end_header
         if not self.gs_model_loaded:
             return None
 
-        with self.frame_lock:
-            if self.latest_rgb is None:
-                return None
-            frame_rgb = self.latest_rgb.copy()
+        # Use cached prediction from pipeline instead of running inference again
+        with self.latest_splat_lock:
+            prediction = self.latest_prediction
+
+        if prediction is None:
+            # Pipeline hasn't produced a prediction yet
+            return None
 
         try:
             from depth_anything_3.model.utils.gs_renderer import run_renderer_in_chunk_w_trj_mode
 
             start_time = time.time()
 
-            # Run inference with GS enabled
-            with torch.no_grad():
-                prediction = self.gs_model.inference(
-                    [frame_rgb],
-                    infer_gs=True,
-                    process_res=504
-                )
-
             if prediction.gaussians is None:
-                print("⚠️ No Gaussians generated")
+                print("⚠️ No Gaussians in cached prediction")
                 return None
 
             # Get camera parameters for rendering
@@ -676,8 +718,15 @@ end_header
             gs_image = rendered_color[0, 0].permute(1, 2, 0).cpu().numpy()
             gs_image = (gs_image.clip(0, 1) * 255).astype(np.uint8)
 
+            # Get frame dimensions for resize
+            with self.frame_lock:
+                if self.latest_rgb is not None:
+                    target_h, target_w = self.latest_rgb.shape[:2]
+                else:
+                    target_h, target_w = h, w
+
             # Resize to match original frame size
-            gs_image = cv2.resize(gs_image, (frame_rgb.shape[1], frame_rgb.shape[0]))
+            gs_image = cv2.resize(gs_image, (target_w, target_h))
 
             self.gs_inference_time = (time.time() - start_time) * 1000
 
@@ -757,13 +806,14 @@ end_header
         try:
             import struct
 
-            # Run inference with GS enabled
-            with torch.no_grad():
-                prediction = self.gs_model.inference(
-                    [frame_rgb],
-                    infer_gs=True,
-                    process_res=504
-                )
+            # Run inference with GS enabled (with lock to prevent concurrent access)
+            with self.gs_model_lock:
+                with torch.no_grad():
+                    prediction = self.gs_model.inference(
+                        [frame_rgb],
+                        infer_gs=True,
+                        process_res=504
+                    )
 
             if prediction.gaussians is None:
                 print("⚠️ No Gaussians generated for export")
@@ -850,13 +900,14 @@ end_header
             return None
 
         try:
-            # Run inference with GS enabled
-            with torch.no_grad():
-                prediction = self.gs_model.inference(
-                    [frame_rgb],
-                    infer_gs=True,
-                    process_res=504
-                )
+            # Run inference with GS enabled (with lock to prevent concurrent access)
+            with self.gs_model_lock:
+                with torch.no_grad():
+                    prediction = self.gs_model.inference(
+                        [frame_rgb],
+                        infer_gs=True,
+                        process_res=504
+                    )
 
             if prediction.gaussians is None:
                 print("⚠️ No Gaussians generated for JSON export")
@@ -1825,6 +1876,10 @@ def gs_frame():
     from flask import request
     if not processor.gs_model_loaded:
         return jsonify({'error': 'GS model not loaded. Call /load_gs_model first'}), 400
+
+    # Check if pipeline has produced a prediction yet
+    if processor.latest_prediction is None:
+        return jsonify({'error': 'Pipeline warming up, please wait...'}), 503
 
     # Get trj_mode parameter (default: wander)
     trj_mode = request.args.get('trj_mode', 'wander')

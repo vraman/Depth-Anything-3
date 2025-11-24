@@ -583,6 +583,157 @@ end_header
                 return jpeg.tobytes()
         return None
 
+    def export_gaussians_splat(self):
+        """Export gaussians in .splat format for WebGL rendering
+
+        .splat format (antimatter15): 32 bytes per gaussian
+        - position: 3 x float32 (12 bytes)
+        - scale: 3 x float32 (12 bytes) - actual scales (NOT log)
+        - color: 4 x uint8 RGBA (4 bytes)
+        - rotation: 4 x uint8 quaternion (4 bytes) - normalized to 0-255
+        """
+        if not self.gs_model_loaded:
+            return None
+
+        with self.frame_lock:
+            if self.latest_rgb is None:
+                return None
+            frame_rgb = self.latest_rgb.copy()
+
+        try:
+            import struct
+
+            # Run inference with GS enabled
+            with torch.no_grad():
+                prediction = self.gs_model.inference(
+                    [frame_rgb],
+                    infer_gs=True,
+                    process_res=504
+                )
+
+            if prediction.gaussians is None:
+                print("⚠️ No Gaussians generated for export")
+                return None
+
+            gaussians = prediction.gaussians
+
+            # Extract gaussian parameters (batch=0)
+            means = gaussians.means[0].cpu().numpy()  # (N, 3)
+            scales = gaussians.scales[0].cpu().numpy()  # (N, 3)
+            rotations = gaussians.rotations[0].cpu().numpy()  # (N, 4) wxyz
+            harmonics = gaussians.harmonics[0].cpu().numpy()  # (N, 3, d_sh)
+            opacities = gaussians.opacities[0].cpu().numpy()  # (N,)
+
+            n_gaussians = means.shape[0]
+
+            # Filter out low-opacity gaussians (they contribute little to rendering)
+            opacity_threshold = 0.05  # Only keep gaussians with opacity > 5%
+            valid_mask = opacities > opacity_threshold
+
+            means = means[valid_mask]
+            scales = scales[valid_mask]
+            rotations = rotations[valid_mask]
+            harmonics = harmonics[valid_mask]
+            opacities = opacities[valid_mask]
+
+            n_gaussians_filtered = means.shape[0]
+            print(f"📦 Exporting {n_gaussians_filtered}/{n_gaussians} gaussians to .splat format (filtered by opacity>{opacity_threshold})")
+
+            # Convert SH DC band to RGB color
+            # SH DC coefficient to color: color = 0.5 + C0 * sh_dc
+            # C0 = 0.28209479177387814
+            C0 = 0.28209479177387814
+            sh_dc = harmonics[:, :, 0]  # (N, 3)
+            colors = np.clip((0.5 + C0 * sh_dc) * 255, 0, 255).astype(np.uint8)  # (N, 3)
+
+            # Convert opacity to alpha (sigmoid already applied in model)
+            alphas = np.clip(opacities * 255, 0, 255).astype(np.uint8)  # (N,)
+
+            # Apply minimum scale threshold to avoid zero-sized gaussians
+            min_scale = 0.001
+            actual_scales = np.maximum(scales, min_scale).astype(np.float32)
+
+            # Normalize quaternions to signed bytes (-128 to 127)
+            # Map from [-1, 1] to [-128, 127]
+            rot_normalized = (rotations * 127.0).clip(-128, 127).astype(np.int8)
+
+            # Build .splat binary data
+            # Format: position(12) + scale(12) + rgba(4) + rot(4) = 32 bytes per gaussian
+            buffer = bytearray(n_gaussians_filtered * 32)
+
+            for i in range(n_gaussians_filtered):
+                offset = i * 32
+                # Position (3 x float32)
+                struct.pack_into('fff', buffer, offset, means[i, 0], means[i, 1], means[i, 2])
+                # Actual scale (3 x float32)
+                struct.pack_into('fff', buffer, offset + 12, actual_scales[i, 0], actual_scales[i, 1], actual_scales[i, 2])
+                # RGBA (4 x uint8)
+                buffer[offset + 24] = colors[i, 0]
+                buffer[offset + 25] = colors[i, 1]
+                buffer[offset + 26] = colors[i, 2]
+                buffer[offset + 27] = alphas[i]
+                # Quaternion (4 x int8 signed bytes) - wxyz order
+                struct.pack_into('bbbb', buffer, offset + 28,
+                                rot_normalized[i, 0], rot_normalized[i, 1],
+                                rot_normalized[i, 2], rot_normalized[i, 3])
+
+            return bytes(buffer)
+
+        except Exception as e:
+            print(f"❌ Gaussian export error: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+
+    def export_gaussians_json(self):
+        """Export gaussians as JSON for Three.js point cloud rendering"""
+        if not self.gs_model_loaded:
+            return None
+
+        with self.frame_lock:
+            if self.latest_rgb is None:
+                return None
+            frame_rgb = self.latest_rgb.copy()
+
+        try:
+            # Run inference with GS enabled
+            with torch.no_grad():
+                prediction = self.gs_model.inference(
+                    [frame_rgb],
+                    infer_gs=True,
+                    process_res=504
+                )
+
+            if prediction.gaussians is None:
+                print("⚠️ No Gaussians generated for JSON export")
+                return None
+
+            gaussians = prediction.gaussians
+
+            # Extract gaussian parameters
+            means = gaussians.means[0].cpu().numpy()  # (N, 3)
+            harmonics = gaussians.harmonics[0].cpu().numpy()  # (N, 3, d_sh)
+
+            n_gaussians = means.shape[0]
+            print(f"📦 Exporting {n_gaussians} gaussians to JSON")
+
+            # Convert SH DC band to RGB color (normalized 0-1)
+            C0 = 0.28209479177387814
+            sh_dc = harmonics[:, :, 0]  # (N, 3)
+            colors = np.clip(0.5 + C0 * sh_dc, 0, 1)  # (N, 3)
+
+            return {
+                'count': n_gaussians,
+                'positions': means.tolist(),
+                'colors': colors.tolist()
+            }
+
+        except Exception as e:
+            print(f"❌ Gaussian JSON export error: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+
     def stop(self):
         """Stop processing"""
         self.running = False
@@ -758,6 +909,19 @@ HTML_TEMPLATE = """
         <button id="toggle-gs-source" onclick="toggleGSSource()">🔄 Show Client-Side</button>
         <button onclick="setTrjMode('wander')">🚶 Wander</button>
         <button onclick="setTrjMode('dolly_zoom')">🎬 Dolly Zoom</button>
+        <button onclick="loadInteractiveGS()">🎮 Interactive 3D</button>
+    </div>
+
+    <!-- Interactive 3DGS viewer using gsplat.js -->
+    <div id="interactive-gs-container" style="display: none;">
+        <div id="gsplat-container" style="width:100%; max-width:1280px; height:720px; margin:0 auto; border:2px solid #9C27B0; border-radius:8px; position:relative;"></div>
+        <div class="splat-stats" id="interactive-stats">Gaussians: -- | FPS: -- | Drag to rotate</div>
+    </div>
+
+    <div class="controls" id="interactive-controls" style="display: none;">
+        <button onclick="resetInteractiveView()">🎯 Reset View</button>
+        <button onclick="refreshGaussians()">🔄 Refresh Gaussians</button>
+        <button onclick="toggleView('gs')">⬅️ Back to Server View</button>
     </div>
 
     <div class="info" style="margin-top: 20px;">
@@ -782,6 +946,9 @@ HTML_TEMPLATE = """
         let gsLoading = false;
         let gsSource = 'server'; // 'server' or 'client'
         let currentTrjMode = 'wander'; // 'wander' or 'dolly_zoom'
+
+        // === Interactive 3DGS viewer state (gsplat.js) ===
+        // gsplat.js state is managed inside loadInteractiveGS()
 
         // Initialize point cloud viewer
         function init3D() {
@@ -1092,11 +1259,13 @@ HTML_TEMPLATE = """
             const pointcloudContainer = document.getElementById('pointcloud-container');
             const gsContainer = document.getElementById('gs-container');
             const clientGsContainer = document.getElementById('client-gs-container');
+            const interactiveGsContainer = document.getElementById('interactive-gs-container');
             const toggleButton = document.getElementById('toggle-view');
             const toggleSplatButton = document.getElementById('toggle-splat');
             const viewLabel = document.getElementById('view-mode-label');
             const controls3D = document.getElementById('3d-controls');
             const gsControls = document.getElementById('gs-controls');
+            const interactiveControls = document.getElementById('interactive-controls');
 
             // Clear all intervals
             if (window.pointCloudInterval) {
@@ -1111,14 +1280,18 @@ HTML_TEMPLATE = """
                 clearInterval(window.serverGSInterval);
                 window.serverGSInterval = null;
             }
+            // Stop live updates for interactive viewer
+            stopLiveUpdates();
 
             // Hide all containers
             streamContainer.style.display = 'none';
             pointcloudContainer.style.display = 'none';
             gsContainer.style.display = 'none';
             clientGsContainer.style.display = 'none';
+            interactiveGsContainer.style.display = 'none';
             controls3D.style.display = 'none';
             gsControls.style.display = 'none';
+            interactiveControls.style.display = 'none';
 
             // Reset button states
             toggleButton.classList.remove('active');
@@ -1180,6 +1353,15 @@ HTML_TEMPLATE = """
                 window.clientSplatInterval = setInterval(updateClientSplat, 500);
                 animateClientSplat();
 
+            } else if (viewMode === 'interactive') {
+                // Interactive 3DGS mode with OrbitControls
+                interactiveGsContainer.style.display = 'block';
+                interactiveControls.style.display = 'block';
+                toggleSplatButton.classList.add('active');
+                toggleButton.textContent = '🔄 Switch to 3D';
+                toggleSplatButton.textContent = '✨ Back to 2D';
+                viewLabel.textContent = '3DGS Interactive View (GIANT Model)';
+
             } else {
                 // 2D mode
                 streamContainer.style.display = 'block';
@@ -1208,6 +1390,182 @@ HTML_TEMPLATE = """
             }
         }
 
+        // === Interactive 3D Point Cloud Viewer ===
+        let interactiveScene = null;
+        let interactiveCamera = null;
+        let interactiveRenderer = null;
+        let interactiveControls = null;
+        let gsplatLoading = false;
+        let SPLAT_LIB = null; // Store reference to gsplat.js library
+        let liveUpdateInterval = null; // Interval for live updates
+        let isUpdatingLive = false; // Flag to prevent concurrent updates
+
+        // Load gaussians from server using gsplat.js
+        async function loadInteractiveGS() {
+            // First ensure GS model is loaded
+            if (!gsModelLoaded) {
+                document.getElementById('interactive-stats').textContent = 'Loading GIANT model...';
+                await loadServerGS();
+            }
+
+            if (!gsModelLoaded) {
+                document.getElementById('interactive-stats').textContent = 'Failed to load model';
+                return;
+            }
+
+            if (gsplatLoading) return;
+            gsplatLoading = true;
+
+            // Switch to interactive view mode
+            toggleView('interactive');
+
+            document.getElementById('interactive-stats').textContent = 'Loading gsplat.js library...';
+
+            try {
+                // Dynamically import gsplat.js and store reference
+                if (!SPLAT_LIB) {
+                    SPLAT_LIB = await import('https://cdn.jsdelivr.net/npm/gsplat@1.2.9/+esm');
+                }
+                const SPLAT = SPLAT_LIB;
+
+                const container = document.getElementById('gsplat-container');
+                container.innerHTML = '';
+
+                // Clear previous renderer if exists
+                if (interactiveRenderer && interactiveRenderer.canvas) {
+                    interactiveRenderer.canvas.remove();
+                }
+
+                document.getElementById('interactive-stats').textContent = 'Creating gsplat viewer...';
+
+                // Create gsplat.js components
+                interactiveScene = new SPLAT.Scene();
+                interactiveCamera = new SPLAT.Camera();
+                interactiveRenderer = new SPLAT.WebGLRenderer();
+                interactiveControls = new SPLAT.OrbitControls(interactiveCamera, interactiveRenderer.canvas);
+
+                // Set canvas size
+                const width = container.clientWidth || 1280;
+                const height = container.clientHeight || 720;
+                interactiveRenderer.setSize(width, height);
+                container.appendChild(interactiveRenderer.canvas);
+
+                document.getElementById('interactive-stats').textContent = 'Fetching gaussian splats from server...';
+
+                // Load the splat from our endpoint
+                const url = window.location.origin + '/gs_splat';
+                await SPLAT.Loader.LoadAsync(url, interactiveScene, (progress) => {
+                    document.getElementById('interactive-stats').textContent =
+                        `Loading splats: ${Math.round(progress * 100)}%`;
+                });
+
+                const splatCount = interactiveScene.children ? interactiveScene.children.length : 'unknown';
+
+                // Set camera to match original camera perspective
+                // In camera coordinates: camera at origin, looking down +Z axis
+                // gsplat.js uses direct property assignment
+                if (interactiveCamera.position) {
+                    interactiveCamera.position.x = 0;
+                    interactiveCamera.position.y = 0;
+                    interactiveCamera.position.z = -5; // Position camera behind scene
+                }
+                if (interactiveCamera.rotation) {
+                    interactiveCamera.rotation.x = 0;
+                    interactiveCamera.rotation.y = 0;
+                    interactiveCamera.rotation.z = 0;
+                }
+
+                document.getElementById('interactive-stats').textContent =
+                    `Loaded ${splatCount} splats | Drag to rotate, scroll to zoom`;
+
+                // Animation loop
+                let frameCount = 0, lastTime = Date.now();
+                const animate = () => {
+                    if (viewMode !== 'interactive') return;
+                    requestAnimationFrame(animate);
+                    interactiveControls.update();
+                    interactiveRenderer.render(interactiveScene, interactiveCamera);
+                    frameCount++;
+                    if (Date.now() - lastTime >= 1000) {
+                        document.getElementById('interactive-stats').textContent =
+                            `FPS: ${frameCount} | Drag to rotate, scroll to zoom`;
+                        frameCount = 0;
+                        lastTime = Date.now();
+                    }
+                };
+                requestAnimationFrame(animate);
+
+                // Start live updates (update every second)
+                startLiveUpdates();
+
+            } catch (error) {
+                console.error('Interactive view error:', error);
+                document.getElementById('interactive-stats').textContent = 'Error: ' + error.message;
+            } finally {
+                gsplatLoading = false;
+            }
+        }
+
+        // Start live updates of splats
+        function startLiveUpdates() {
+            // Stop any existing interval
+            stopLiveUpdates();
+
+            // Update every 1000ms (1 second)
+            liveUpdateInterval = setInterval(async () => {
+                await updateSplatLive();
+            }, 1000);
+        }
+
+        // Stop live updates
+        function stopLiveUpdates() {
+            if (liveUpdateInterval) {
+                clearInterval(liveUpdateInterval);
+                liveUpdateInterval = null;
+            }
+        }
+
+        // Update splat data from server
+        async function updateSplatLive() {
+            if (!SPLAT_LIB || !interactiveScene || viewMode !== 'interactive' || isUpdatingLive) {
+                return;
+            }
+
+            isUpdatingLive = true;
+            try {
+                // Remove all existing splat objects from scene
+                if (interactiveScene.children && Array.isArray(interactiveScene.children)) {
+                    while (interactiveScene.children.length > 0) {
+                        interactiveScene.children.pop();
+                    }
+                }
+
+                // Load new splat data with a cache-busting timestamp
+                const url = window.location.origin + '/gs_splat?t=' + Date.now();
+                await SPLAT_LIB.Loader.LoadAsync(url, interactiveScene);
+
+            } catch (error) {
+                console.error('Live update error:', error);
+            } finally {
+                isUpdatingLive = false;
+            }
+        }
+
+        // Reset interactive view camera
+        function resetInteractiveView() {
+            if (interactiveControls && interactiveControls.reset) {
+                // Reset controls to default view
+                interactiveControls.reset();
+            }
+        }
+
+        // Refresh gaussians from server
+        async function refreshGaussians() {
+            document.getElementById('interactive-stats').textContent = 'Refreshing...';
+            gsplatLoading = false;
+            await loadInteractiveGS();
+        }
+
         // Handle window resize
         window.addEventListener('resize', () => {
             if (renderer && viewMode === '3d') {
@@ -1222,6 +1580,7 @@ HTML_TEMPLATE = """
                 clientCamera.updateProjectionMatrix();
                 clientRenderer.setSize(container.clientWidth, container.clientHeight);
             }
+            // GaussianSplats3D handles its own resize automatically
         });
     </script>
 </body>
@@ -1334,6 +1693,29 @@ def gs_status():
         'model_loaded': processor.gs_model_loaded,
         'last_inference_ms': processor.gs_inference_time
     })
+
+@app.route('/gs_splat')
+def gs_splat():
+    """Export gaussians in .splat format for client-side WebGL rendering"""
+    if not processor.gs_model_loaded:
+        return jsonify({'error': 'GS model not loaded'}), 400
+
+    splat_data = processor.export_gaussians_splat()
+    if splat_data is not None:
+        return Response(splat_data, mimetype='application/octet-stream',
+                       headers={'Content-Disposition': 'attachment; filename=scene.splat'})
+    return jsonify({'error': 'Failed to export gaussians'}), 500
+
+@app.route('/gs_json')
+def gs_json():
+    """Export gaussians as JSON for Three.js point cloud rendering"""
+    if not processor.gs_model_loaded:
+        return jsonify({'error': 'GS model not loaded'}), 400
+
+    json_data = processor.export_gaussians_json()
+    if json_data is not None:
+        return jsonify(json_data)
+    return jsonify({'error': 'Failed to export gaussians'}), 500
 
 def main():
     parser = argparse.ArgumentParser(

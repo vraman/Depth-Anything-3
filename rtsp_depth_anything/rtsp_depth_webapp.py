@@ -1319,7 +1319,6 @@ HTML_TEMPLATE = """
 
         // Initialize server interactive viewer
         async function loadServerInteractive() {
-            console.log('loadServerInteractive called, gsModelLoaded:', gsModelLoaded);
             const statsEl = document.getElementById('server-interactive-stats');
             if (!statsEl) {
                 console.error('server-interactive-stats element not found!');
@@ -1329,9 +1328,7 @@ HTML_TEMPLATE = """
 
             // First ensure GS model is loaded
             if (!gsModelLoaded) {
-                console.log('Loading GS model first...');
                 await loadServerGS();
-                console.log('loadServerGS returned, gsModelLoaded:', gsModelLoaded);
             }
 
             if (!gsModelLoaded) {
@@ -1599,7 +1596,6 @@ HTML_TEMPLATE = """
 
         // Mouse down handler for GS view
         function gsMouseDown(e) {
-            console.log('gsMouseDown', gsModelLoaded);
             if (!gsModelLoaded) return;
             gsDragging = true;
             gsLastX = e.clientX;
@@ -1667,12 +1663,9 @@ HTML_TEMPLATE = """
 
         // Nudge GS camera by a small amount in a given direction
         function nudgeGSCamera(direction) {
-            if (!gsModelLoaded) {
-                console.log('Model not loaded yet');
-                return;
-            }
+            if (!gsModelLoaded) return;
 
-            const nudgeAngle = 2 * Math.PI / 180;  // 2 degrees
+            const nudgeAngle = 5 * Math.PI / 180;  // 5 degrees (increased from 2)
             const zoomFactor = 0.1;
 
             switch(direction) {

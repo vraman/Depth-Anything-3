@@ -64,9 +64,16 @@ def render_3dgs(
     b, _, _ = extrinsics.shape
 
     if background_color is None:
-        background_color = repeat(torch.tensor([0.0, 0.0, 0.0]), "c -> b c", b=b).to(
-            gaussian_sh_coefficients
-        )
+        # Default background is black RGB. For RGB+D and RGB+ED modes, we need 4 channels
+        # (the 4th channel is depth background, typically 0)
+        if color_mode in ["RGB+D", "RGB+ED"]:
+            background_color = repeat(torch.tensor([0.0, 0.0, 0.0, 0.0]), "c -> b c", b=b).to(
+                gaussian_sh_coefficients
+            )
+        else:
+            background_color = repeat(torch.tensor([0.0, 0.0, 0.0]), "c -> b c", b=b).to(
+                gaussian_sh_coefficients
+            )
 
     if use_sh:
         _, _, _, n = gaussian_sh_coefficients.shape

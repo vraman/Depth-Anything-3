@@ -1237,6 +1237,7 @@ HTML_TEMPLATE = """
         <button onclick="nudgeGSCamera('right')" title="Look right">➡️</button>
         <button onclick="nudgeGSCamera('zoomin')" title="Zoom in">🔍+</button>
         <button onclick="nudgeGSCamera('zoomout')" title="Zoom out">🔍-</button>
+        <button onclick="resetGSCamera()" title="Reset to default view">🔄 Reset</button>
     </div>
 
     <!-- Server-side Interactive 3DGS viewer -->
@@ -1293,9 +1294,9 @@ HTML_TEMPLATE = """
 
         // === GS Interactive camera state (direct on GS view) ===
         let gsBaseCamera = null;      // 4x4 matrix as flat array (16 floats, row-major)
-        let gsCameraRotX = 0;         // rotation around X axis (pitch)
-        let gsCameraRotY = 0;         // rotation around Y axis (yaw)
-        let gsCameraZoom = 1.0;       // zoom factor
+        let gsCameraTransX = 0;       // translation along X axis (left/right)
+        let gsCameraTransY = 0;       // translation along Y axis (up/down)
+        let gsCameraZoom = 1.0;       // zoom factor (camera distance)
         let gsDragging = false;
         let gsLastX = 0;
         let gsLastY = 0;
@@ -1605,27 +1606,40 @@ HTML_TEMPLATE = """
         }
 
         // Mouse move handler for GS view
-        function gsMouseMove(e) {
+        async function gsMouseMove(e) {
             if (!gsDragging || !gsModelLoaded) return;
-            console.log('gsMouseMove', gsDragging);
+
+            // Fetch base camera if not loaded yet
+            if (!gsBaseCamera) {
+                try {
+                    const response = await fetch('/gs_camera');
+                    const data = await response.json();
+                    if (!data.error) {
+                        gsBaseCamera = data.camera;
+                    } else {
+                        return;
+                    }
+                } catch (err) {
+                    return;
+                }
+            }
 
             const dx = e.clientX - gsLastX;
             const dy = e.clientY - gsLastY;
             gsLastX = e.clientX;
             gsLastY = e.clientY;
 
-            // Update rotation (sensitivity: 0.5 degrees per pixel)
-            gsCameraRotY += dx * 0.5 * Math.PI / 180;
-            gsCameraRotX += dy * 0.5 * Math.PI / 180;
+            // Update translation (sensitivity: 0.0005 per pixel for more visible panning)
+            gsCameraTransX += dx * 0.0005;
+            gsCameraTransY += dy * 0.0005;
 
-            // Clamp pitch to prevent gimbal lock
-            gsCameraRotX = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, gsCameraRotX));
+            // Clamp translation to stay within valid view range
+            const maxTrans = 0.15;
+            gsCameraTransX = Math.max(-maxTrans, Math.min(maxTrans, gsCameraTransX));
+            gsCameraTransY = Math.max(-maxTrans, Math.min(maxTrans, gsCameraTransY));
 
-            // Enable interactive mode
+            // Enable interactive mode - the regular update loop will use the custom camera
             gsInteractiveMode = true;
-
-            // Request render with custom camera
-            requestGSRender();
         }
 
         // Mouse up handler for GS view
@@ -1635,26 +1649,38 @@ HTML_TEMPLATE = """
         }
 
         // Mouse wheel handler for GS view zoom
-        function gsMouseWheel(e) {
+        async function gsMouseWheel(e) {
             if (!gsModelLoaded) return;
             e.preventDefault();
 
-            // Zoom in/out
-            const zoomDelta = e.deltaY > 0 ? 1.1 : 0.9;
+            // Fetch base camera if not loaded yet
+            if (!gsBaseCamera) {
+                try {
+                    const response = await fetch('/gs_camera');
+                    const data = await response.json();
+                    if (!data.error) {
+                        gsBaseCamera = data.camera;
+                    } else {
+                        return;
+                    }
+                } catch (err) {
+                    return;
+                }
+            }
+
+            // Zoom in/out (limited range for 2.5D scene)
+            const zoomDelta = e.deltaY > 0 ? 1.05 : 0.95;
             gsCameraZoom *= zoomDelta;
-            gsCameraZoom = Math.max(0.1, Math.min(5.0, gsCameraZoom));
+            gsCameraZoom = Math.max(0.5, Math.min(2.0, gsCameraZoom));
 
-            // Enable interactive mode
+            // Enable interactive mode - the regular update loop will use the custom camera
             gsInteractiveMode = true;
-
-            // Request render with custom camera
-            requestGSRender();
         }
 
         // Reset GS camera to base
         function resetGSCamera() {
-            gsCameraRotX = 0;
-            gsCameraRotY = 0;
+            gsCameraTransX = 0;
+            gsCameraTransY = 0;
             gsCameraZoom = 1.0;
             gsInteractiveMode = false;
             // Resume normal trajectory mode rendering
@@ -1662,116 +1688,153 @@ HTML_TEMPLATE = """
         }
 
         // Nudge GS camera by a small amount in a given direction
+        // Uses TRANSLATION (not rotation) because 3DGS from monocular depth is 2.5D
+        // and only supports small view changes. Translation moves camera position
+        // while keeping it looking in the same direction (like the wander trajectory).
         function nudgeGSCamera(direction) {
-            if (!gsModelLoaded) return;
+            if (!gsModelLoaded) {
+                console.log('nudgeGSCamera: model not loaded');
+                return;
+            }
 
-            const nudgeAngle = 5 * Math.PI / 180;  // 5 degrees (increased from 2)
-            const zoomFactor = 0.1;
+            // Base camera should already be loaded by loadServerGS, but check anyway
+            if (!gsBaseCamera) {
+                console.warn('nudgeGSCamera: base camera not yet loaded, fetching...');
+                // Async fetch - will work on next click
+                fetch('/gs_camera')
+                    .then(r => r.json())
+                    .then(data => {
+                        if (!data.error) {
+                            gsBaseCamera = data.camera;
+                            console.log('nudgeGSCamera: loaded base camera (async)');
+                        }
+                    });
+                return;
+            }
+
+            // Translation amount - similar to wander path which uses r = max_disp/fx ≈ 0.05
+            // Increased from 0.01 to 0.03 for more visible effect
+            const translateStep = 0.03;  // Per click step in camera-local units
+            const zoomFactor = 0.05;  // 5% zoom per click
 
             switch(direction) {
                 case 'up':
-                    gsCameraRotX -= nudgeAngle;  // Look up
+                    gsCameraTransY -= translateStep;  // Move camera up (negative Y in camera space)
                     break;
                 case 'down':
-                    gsCameraRotX += nudgeAngle;  // Look down
+                    gsCameraTransY += translateStep;  // Move camera down
                     break;
                 case 'left':
-                    gsCameraRotY -= nudgeAngle;  // Look left
+                    gsCameraTransX -= translateStep;  // Move camera left
                     break;
                 case 'right':
-                    gsCameraRotY += nudgeAngle;  // Look right
+                    gsCameraTransX += translateStep;  // Move camera right
                     break;
                 case 'zoomin':
-                    gsCameraZoom = Math.max(0.1, gsCameraZoom - zoomFactor);
+                    gsCameraZoom = Math.max(0.5, gsCameraZoom - zoomFactor);  // Move closer
                     break;
                 case 'zoomout':
-                    gsCameraZoom = Math.min(5.0, gsCameraZoom + zoomFactor);
+                    gsCameraZoom = Math.min(2.0, gsCameraZoom + zoomFactor);  // Move farther
                     break;
             }
 
-            // Clamp pitch
-            gsCameraRotX = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, gsCameraRotX));
+            // Clamp translation to stay within valid view range
+            // Wander uses r = max_disp/fx ≈ 24/480 ≈ 0.05, but we can allow more
+            const maxTrans = 0.15;  // Max displacement in camera-local units
+            gsCameraTransX = Math.max(-maxTrans, Math.min(maxTrans, gsCameraTransX));
+            gsCameraTransY = Math.max(-maxTrans, Math.min(maxTrans, gsCameraTransY));
 
-            // Enable interactive mode and request render
+            console.log(`nudgeGSCamera: dir=${direction}, X=${gsCameraTransX.toFixed(4)}, Y=${gsCameraTransY.toFixed(4)}, zoom=${gsCameraZoom.toFixed(3)}`);
+
+            // Enable interactive mode - the regular update loop will use the custom camera
             gsInteractiveMode = true;
-            requestGSRender();
+            // Trigger immediate update with new camera
+            updateServerGS();
         }
 
-        // Get transformed camera for GS view - apply small rotations to camera orientation
+        // Helper: 4x4 matrix multiply (row-major) A @ B
+        function mat4Multiply(A, B) {
+            const result = new Array(16).fill(0);
+            for (let row = 0; row < 4; row++) {
+                for (let col = 0; col < 4; col++) {
+                    for (let k = 0; k < 4; k++) {
+                        result[row * 4 + col] += A[row * 4 + k] * B[k * 4 + col];
+                    }
+                }
+            }
+            return result;
+        }
+
+        // Helper: Invert a 4x4 matrix (assumes affine transform with orthonormal rotation)
+        function mat4InvertAffine(m) {
+            // For affine matrix [R|t; 0|1], inverse is [R^T | -R^T*t; 0|1]
+            // Extract rotation (3x3 upper-left)
+            const r00 = m[0], r01 = m[1], r02 = m[2], tx = m[3];
+            const r10 = m[4], r11 = m[5], r12 = m[6], ty = m[7];
+            const r20 = m[8], r21 = m[9], r22 = m[10], tz = m[11];
+
+            // R^T (transpose of rotation)
+            // -R^T * t
+            const itx = -(r00 * tx + r10 * ty + r20 * tz);
+            const ity = -(r01 * tx + r11 * ty + r21 * tz);
+            const itz = -(r02 * tx + r12 * ty + r22 * tz);
+
+            return [
+                r00, r10, r20, itx,
+                r01, r11, r21, ity,
+                r02, r12, r22, itz,
+                0,   0,   0,   1
+            ];
+        }
+
+        // Get transformed camera for GS view - apply translation to camera position
+        // Uses translation instead of rotation because 3DGS from monocular depth is 2.5D
+        // and only supports small view changes. This mimics the wander trajectory approach.
+        //
+        // The wander path applies: c2w_new = c2w @ T where T[:,:3,3] = [-x, -y, -z] * -1
+        // For w2c, this becomes: w2c_new = T_inv @ w2c
         function getGSTransformedCamera() {
             if (!gsBaseCamera) return null;
 
-            // If no rotation applied, return base camera directly
-            if (gsCameraRotX === 0 && gsCameraRotY === 0 && gsCameraZoom === 1.0) {
+            // If no translation applied, return base camera directly
+            if (gsCameraTransX === 0 && gsCameraTransY === 0 && gsCameraZoom === 1.0) {
                 return gsBaseCamera.slice(); // return copy
             }
 
             // gsBaseCamera is a 4x4 world-to-camera (w2c) matrix in row-major order
-            const w2c = gsBaseCamera;
+            // wander path uses: c2w_new = c2w @ T, where T is translation matrix
+            // For w2c: w2c_new = T_inv @ w2c
 
-            // Extract rotation part (3x3) and translation
-            const R00 = w2c[0], R01 = w2c[1], R02 = w2c[2], tx = w2c[3];
-            const R10 = w2c[4], R11 = w2c[5], R12 = w2c[6], ty = w2c[7];
-            const R20 = w2c[8], R21 = w2c[9], R22 = w2c[10], tz = w2c[11];
+            // Translation values (similar scale to wander path: r = max_disp/fx ≈ 0.05)
+            const tx = gsCameraTransX;
+            const ty = gsCameraTransY;
+            const tz = (gsCameraZoom - 1.0) * 0.5;  // Zoom translates in Z
 
-            // Create rotation matrices for pitch (X) and yaw (Y)
-            // Apply small rotations in camera's local frame
-            const cosX = Math.cos(gsCameraRotX), sinX = Math.sin(gsCameraRotX);
-            const cosY = Math.cos(gsCameraRotY), sinY = Math.sin(gsCameraRotY);
-
-            // Rotation around X axis (pitch - up/down)
-            // [1,    0,     0   ]
-            // [0,    cosX, -sinX]
-            // [0,    sinX,  cosX]
-
-            // Rotation around Y axis (yaw - left/right)
-            // [cosY,  0, sinY]
-            // [0,     1, 0   ]
-            // [-sinY, 0, cosY]
-
-            // Combined rotation: Ry * Rx (apply pitch first, then yaw)
-            // This gives us a delta rotation matrix
-            const d00 = cosY;
-            const d01 = sinY * sinX;
-            const d02 = sinY * cosX;
-            const d10 = 0;
-            const d11 = cosX;
-            const d12 = -sinX;
-            const d20 = -sinY;
-            const d21 = cosY * sinX;
-            const d22 = cosY * cosX;
-
-            // Apply delta rotation: R_new = delta * R_original
-            const nr00 = d00*R00 + d01*R10 + d02*R20;
-            const nr01 = d00*R01 + d01*R11 + d02*R21;
-            const nr02 = d00*R02 + d01*R12 + d02*R22;
-
-            const nr10 = d10*R00 + d11*R10 + d12*R20;
-            const nr11 = d10*R01 + d11*R11 + d12*R21;
-            const nr12 = d10*R02 + d11*R12 + d12*R22;
-
-            const nr20 = d20*R00 + d21*R10 + d22*R20;
-            const nr21 = d20*R01 + d21*R11 + d22*R21;
-            const nr22 = d20*R02 + d21*R12 + d22*R22;
-
-            // For zoom, scale the translation (move closer/farther)
-            // Smaller zoom value = closer = smaller translation
-            const ntx = tx * gsCameraZoom;
-            const nty = ty * gsCameraZoom;
-            const ntz = tz * gsCameraZoom;
-
-            // Return new w2c matrix (row-major)
-            return [
-                nr00, nr01, nr02, ntx,
-                nr10, nr11, nr12, nty,
-                nr20, nr21, nr22, ntz,
+            // Create translation matrix T_inv (negated because wander uses * -1)
+            // T_inv = [I | -t] in homogeneous coords
+            // Actually wander does T[:,:3,3] = [x,y,z] * -1, so c2w_new = c2w @ T
+            // T = [[1,0,0,-x], [0,1,0,-y], [0,0,1,-z], [0,0,0,1]]
+            // T_inv = [[1,0,0,x], [0,1,0,y], [0,0,1,z], [0,0,0,1]]
+            // w2c_new = T_inv @ w2c
+            const T_inv = [
+                1, 0, 0, tx,
+                0, 1, 0, ty,
+                0, 0, 1, tz,
                 0, 0, 0, 1
             ];
+
+            // Apply: w2c_new = T_inv @ w2c
+            const w2c_new = mat4Multiply(T_inv, gsBaseCamera);
+
+            return w2c_new;
         }
 
         // Request GS render with custom camera
         async function requestGSRender() {
-            if (gsRenderPending || !gsModelLoaded || viewMode !== 'gs') return;
+            if (gsRenderPending || !gsModelLoaded || viewMode !== 'gs') {
+                console.log(`requestGSRender early return: pending=${gsRenderPending}, loaded=${gsModelLoaded}, mode=${viewMode}`);
+                return;
+            }
 
             // Get base camera if not yet loaded
             if (!gsBaseCamera) {
@@ -1791,7 +1854,14 @@ HTML_TEMPLATE = """
             }
 
             const camera = getGSTransformedCamera();
-            if (!camera) return;
+            if (!camera) {
+                console.log('requestGSRender: getGSTransformedCamera returned null');
+                return;
+            }
+
+            // Log the translation values for debugging
+            console.log(`requestGSRender: tx=${gsCameraTransX.toFixed(4)}, ty=${gsCameraTransY.toFixed(4)}, zoom=${gsCameraZoom.toFixed(3)}`);
+            console.log(`Camera[3,7,11] = ${camera[3].toFixed(4)}, ${camera[7].toFixed(4)}, ${camera[11].toFixed(4)}`);
 
             gsRenderPending = true;
             gsRenderStartTime = Date.now();
@@ -1800,6 +1870,7 @@ HTML_TEMPLATE = """
             statsEl.textContent = 'Rendering custom view...';
 
             try {
+                console.log('requestGSRender: POSTing to /gs_render');
                 const response = await fetch('/gs_render', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -1826,7 +1897,7 @@ HTML_TEMPLATE = """
                 imgEl.src = url;
 
                 const renderTime = Date.now() - gsRenderStartTime;
-                statsEl.textContent = `Model: Loaded | ${renderTime}ms | Pitch: ${(gsCameraRotX * 180 / Math.PI).toFixed(1)}° | Yaw: ${(gsCameraRotY * 180 / Math.PI).toFixed(1)}°`;
+                statsEl.textContent = `Model: Loaded | ${renderTime}ms | X: ${gsCameraTransX.toFixed(3)} | Y: ${gsCameraTransY.toFixed(3)} | Zoom: ${gsCameraZoom.toFixed(2)}`;
 
             } catch (e) {
                 statsEl.textContent = 'Render error: ' + e.message;
@@ -1979,6 +2050,17 @@ HTML_TEMPLATE = """
                     document.getElementById('gs-image').style.display = 'block';
                     document.getElementById('server-stats').textContent = 'Model: Loaded | Drag to rotate, scroll to zoom';
                     console.log('GS model loaded successfully');
+                    // Pre-fetch base camera so it's ready for interactive controls
+                    try {
+                        const camResponse = await fetch('/gs_camera');
+                        const camData = await camResponse.json();
+                        if (!camData.error) {
+                            gsBaseCamera = camData.camera;
+                            console.log('Base camera pre-loaded successfully');
+                        }
+                    } catch (e) {
+                        console.warn('Could not pre-load base camera:', e);
+                    }
                     // Initialize mouse handlers for interactive control
                     initGSOverlay();
                     // Start fetching frames
@@ -2000,13 +2082,29 @@ HTML_TEMPLATE = """
         // Update server-side GS frame
         function updateServerGS() {
             if ((viewMode !== 'gs' && viewMode !== 'splat') || !gsModelLoaded) return;
-            // Skip auto-updates when in interactive mode (user is controlling camera)
-            if (gsInteractiveMode) return;
 
             const gsImage = document.getElementById('gs-image');
             if (gsImage) {
-                // Use fetch to explicitly request the image with trj_mode parameter
-                fetch('/gs_frame?trj_mode=' + currentTrjMode + '&t=' + new Date().getTime())
+                // Build URL with parameters
+                let url = '/gs_frame?t=' + new Date().getTime();
+
+                // If interactive mode, pass custom camera; otherwise use trajectory mode
+                if (gsInteractiveMode && gsBaseCamera) {
+                    const camera = getGSTransformedCamera();
+                    if (camera) {
+                        url += '&camera=' + encodeURIComponent(JSON.stringify(camera));
+                        console.log('updateServerGS: sending custom camera, tx=' + gsCameraTransX.toFixed(4) + ', ty=' + gsCameraTransY.toFixed(4));
+                        console.log('updateServerGS: URL = ' + url.substring(0, 100) + '...');
+                    } else {
+                        console.log('updateServerGS: camera is null, falling back to trj_mode');
+                        url += '&trj_mode=' + currentTrjMode;
+                    }
+                } else {
+                    console.log('updateServerGS: interactive=' + gsInteractiveMode + ', baseCamera=' + !!gsBaseCamera);
+                    url += '&trj_mode=' + currentTrjMode;
+                }
+
+                fetch(url)
                     .then(response => {
                         if (!response.ok) {
                             throw new Error('GS frame request failed: ' + response.status);
@@ -2014,14 +2112,20 @@ HTML_TEMPLATE = """
                         return response.blob();
                     })
                     .then(blob => {
-                        const url = URL.createObjectURL(blob);
+                        const blobUrl = URL.createObjectURL(blob);
                         // Revoke old URL to prevent memory leak
                         if (gsImage.dataset.blobUrl) {
                             URL.revokeObjectURL(gsImage.dataset.blobUrl);
                         }
-                        gsImage.dataset.blobUrl = url;
-                        gsImage.src = url;
+                        gsImage.dataset.blobUrl = blobUrl;
+                        gsImage.src = blobUrl;
                         gsImage.style.display = 'block';
+
+                        // Update stats with camera info when in interactive mode
+                        if (gsInteractiveMode) {
+                            document.getElementById('server-stats').textContent =
+                                `Custom View | X: ${gsCameraTransX.toFixed(3)} | Y: ${gsCameraTransY.toFixed(3)} | Zoom: ${gsCameraZoom.toFixed(2)}`;
+                        }
                     })
                     .catch(error => {
                         console.error('Error fetching GS frame:', error);
@@ -2030,16 +2134,18 @@ HTML_TEMPLATE = """
                     });
             }
 
-            // Fetch status for timing info
-            fetch('/gs_status')
-                .then(response => response.json())
-                .then(data => {
-                    if (data.last_inference_ms > 0) {
-                        document.getElementById('server-stats').textContent =
-                            `Model: Loaded | Inference: ${data.last_inference_ms.toFixed(0)}ms`;
-                    }
-                })
-                .catch(() => {});
+            // Fetch status for timing info (only in non-interactive mode)
+            if (!gsInteractiveMode) {
+                fetch('/gs_status')
+                    .then(response => response.json())
+                    .then(data => {
+                        if (data.last_inference_ms > 0) {
+                            document.getElementById('server-stats').textContent =
+                                `Model: Loaded | Inference: ${data.last_inference_ms.toFixed(0)}ms`;
+                        }
+                    })
+                    .catch(() => {});
+            }
         }
 
         // Sync cameras between client-side viewer and point cloud viewer
@@ -2574,8 +2680,14 @@ def load_gs_model():
 
 @app.route('/gs_frame')
 def gs_frame():
-    """Render a single GS frame using the GIANT model"""
+    """Render a single GS frame using the GIANT model
+
+    Query params:
+        trj_mode: 'wander' or 'dolly_zoom' (default: wander) - used if no custom camera
+        camera: JSON array of 16 floats for custom 4x4 camera matrix (row-major, w2c)
+    """
     from flask import request
+    import json
     if not processor.gs_model_loaded:
         return jsonify({'error': 'GS model not loaded. Call /load_gs_model first'}), 400
 
@@ -2583,12 +2695,29 @@ def gs_frame():
     if processor.latest_prediction is None:
         return jsonify({'error': 'Pipeline warming up, please wait...'}), 503
 
+    # Check for custom camera parameter
+    camera_param = request.args.get('camera', None)
+    if camera_param:
+        try:
+            camera_flat = json.loads(camera_param)
+            if len(camera_flat) == 16:
+                camera_matrix = np.array(camera_flat, dtype=np.float32).reshape(4, 4)
+                print(f"[GS_FRAME] Custom camera received - translation: [{camera_matrix[0,3]:.4f}, {camera_matrix[1,3]:.4f}, {camera_matrix[2,3]:.4f}]")
+                gs_image = processor.render_gs_custom_camera(camera_matrix)
+                if gs_image is not None:
+                    frame_bgr = cv2.cvtColor(gs_image, cv2.COLOR_RGB2BGR)
+                    _, jpeg = cv2.imencode('.jpg', frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                    return Response(jpeg.tobytes(), mimetype='image/jpeg')
+                return jsonify({'error': 'GS render with custom camera failed'}), 500
+        except (json.JSONDecodeError, ValueError) as e:
+            return jsonify({'error': f'Invalid camera parameter: {e}'}), 400
+
     # Get trj_mode parameter (default: wander)
     trj_mode = request.args.get('trj_mode', 'wander')
     if trj_mode not in ['wander', 'dolly_zoom']:
         trj_mode = 'wander'
 
-    # Trigger GS rendering
+    # Trigger GS rendering with trajectory mode
     gs_image = processor.render_gs_frame(trj_mode=trj_mode)
     if gs_image is not None:
         # Convert to JPEG

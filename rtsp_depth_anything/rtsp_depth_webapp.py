@@ -757,11 +757,13 @@ end_header
                 return jpeg.tobytes()
         return None
 
-    def render_gs_custom_camera(self, camera_matrix):
-        """Render GS frame with custom camera (4x4 world-to-camera matrix)
+    def render_gs_with_offset(self, tx=0.0, ty=0.0, tz=0.0):
+        """Render GS frame with camera offset - SIMPLE direct approach.
 
         Args:
-            camera_matrix: 4x4 numpy array representing the camera extrinsics (w2c)
+            tx: X translation offset (positive = move view right)
+            ty: Y translation offset (positive = move view down)
+            tz: Z translation offset (positive = zoom out)
 
         Returns:
             RGB image as numpy array (H, W, 3) uint8, or None if failed
@@ -778,27 +780,38 @@ end_header
 
         try:
             from depth_anything_3.model.utils.gs_renderer import render_3dgs
+            from depth_anything_3.utils.geometry import as_homogeneous
 
             start_time = time.time()
 
             gaussians = prediction.gaussians
             h, w = prediction.depth.shape[-2:]
 
+            # Get original extrinsics (w2c) from prediction
+            extrinsics = torch.from_numpy(prediction.extrinsics).to(self.device).float()
+            if len(extrinsics.shape) == 3:
+                extrinsics = extrinsics[0:1]  # [1, 4, 4]
+            else:
+                extrinsics = extrinsics.unsqueeze(0)
+            extrinsics = as_homogeneous(extrinsics).clone()  # ensure 4x4, make copy
+
+            # SIMPLE: Directly add offsets to the translation column of w2c matrix
+            # w2c matrix format: [R | t] where t = -R @ camera_position
+            # Adding to t directly shifts where the camera "looks from"
+            # Scale up the offsets significantly for visible effect
+            scale = 5.0  # Much larger scale for visible effect
+            extrinsics[0, 0, 3] += tx * scale  # X translation
+            extrinsics[0, 1, 3] += ty * scale  # Y translation
+            extrinsics[0, 2, 3] += tz * scale  # Z translation (depth)
+
             # Use the original intrinsics from prediction (normalized)
             intrinsics = torch.from_numpy(prediction.intrinsics).to(self.device).float()
-            # intrinsics shape: [V, 3, 3] - take first view
             if len(intrinsics.shape) == 3:
                 intrinsics = intrinsics[0:1]  # [1, 3, 3]
 
-            # Convert custom camera matrix to tensor
-            # camera_matrix is 4x4 w2c
-            extrinsics = torch.from_numpy(camera_matrix).unsqueeze(0).to(self.device).float()  # [1, 4, 4]
+            print(f"[GS_OFFSET] tx={tx:.4f}, ty={ty:.4f}, tz={tz:.4f}, scaled: tx={tx*scale:.2f}, ty={ty*scale:.2f}, tz={tz*scale:.2f}")
 
-            # Scale extrinsics translation if metric depth
-            if prediction.is_metric and prediction.scale_factor is not None:
-                extrinsics[:, :3, 3] /= prediction.scale_factor
-
-            # Render using render_3dgs directly (not trajectory mode)
+            # Render using render_3dgs directly
             rendered_color, rendered_depth = render_3dgs(
                 extrinsics=extrinsics,
                 intrinsics=intrinsics,
@@ -2088,19 +2101,16 @@ HTML_TEMPLATE = """
                 // Build URL with parameters
                 let url = '/gs_frame?t=' + new Date().getTime();
 
-                // If interactive mode, pass custom camera; otherwise use trajectory mode
-                if (gsInteractiveMode && gsBaseCamera) {
-                    const camera = getGSTransformedCamera();
-                    if (camera) {
-                        url += '&camera=' + encodeURIComponent(JSON.stringify(camera));
-                        console.log('updateServerGS: sending custom camera, tx=' + gsCameraTransX.toFixed(4) + ', ty=' + gsCameraTransY.toFixed(4));
-                        console.log('updateServerGS: URL = ' + url.substring(0, 100) + '...');
-                    } else {
-                        console.log('updateServerGS: camera is null, falling back to trj_mode');
-                        url += '&trj_mode=' + currentTrjMode;
-                    }
+                // If interactive mode, send tx/ty/tz offsets directly (new simplified API)
+                // Server applies transformation like wander mode does
+                if (gsInteractiveMode) {
+                    // Send offsets - server handles the matrix math
+                    const tx = gsCameraTransX;
+                    const ty = gsCameraTransY;
+                    const tz = (gsCameraZoom - 1.0) * 0.5;  // Convert zoom to Z translation
+                    url += '&tx=' + tx.toFixed(6) + '&ty=' + ty.toFixed(6) + '&tz=' + tz.toFixed(6);
+                    console.log('updateServerGS: sending offsets tx=' + tx.toFixed(4) + ', ty=' + ty.toFixed(4) + ', tz=' + tz.toFixed(4));
                 } else {
-                    console.log('updateServerGS: interactive=' + gsInteractiveMode + ', baseCamera=' + !!gsBaseCamera);
                     url += '&trj_mode=' + currentTrjMode;
                 }
 
@@ -2683,11 +2693,12 @@ def gs_frame():
     """Render a single GS frame using the GIANT model
 
     Query params:
-        trj_mode: 'wander' or 'dolly_zoom' (default: wander) - used if no custom camera
-        camera: JSON array of 16 floats for custom 4x4 camera matrix (row-major, w2c)
+        tx: X translation offset (float, default 0)
+        ty: Y translation offset (float, default 0)
+        tz: Z translation offset (float, default 0) - positive = zoom out
+        trj_mode: 'wander' or 'dolly_zoom' (default: wander) - only used if no tx/ty/tz
     """
     from flask import request
-    import json
     if not processor.gs_model_loaded:
         return jsonify({'error': 'GS model not loaded. Call /load_gs_model first'}), 400
 
@@ -2695,24 +2706,24 @@ def gs_frame():
     if processor.latest_prediction is None:
         return jsonify({'error': 'Pipeline warming up, please wait...'}), 503
 
-    # Check for custom camera parameter
-    camera_param = request.args.get('camera', None)
-    if camera_param:
-        try:
-            camera_flat = json.loads(camera_param)
-            if len(camera_flat) == 16:
-                camera_matrix = np.array(camera_flat, dtype=np.float32).reshape(4, 4)
-                print(f"[GS_FRAME] Custom camera received - translation: [{camera_matrix[0,3]:.4f}, {camera_matrix[1,3]:.4f}, {camera_matrix[2,3]:.4f}]")
-                gs_image = processor.render_gs_custom_camera(camera_matrix)
-                if gs_image is not None:
-                    frame_bgr = cv2.cvtColor(gs_image, cv2.COLOR_RGB2BGR)
-                    _, jpeg = cv2.imencode('.jpg', frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
-                    return Response(jpeg.tobytes(), mimetype='image/jpeg')
-                return jsonify({'error': 'GS render with custom camera failed'}), 500
-        except (json.JSONDecodeError, ValueError) as e:
-            return jsonify({'error': f'Invalid camera parameter: {e}'}), 400
+    # Check for tx/ty/tz offset parameters (new simplified API)
+    tx = request.args.get('tx', None, type=float)
+    ty = request.args.get('ty', None, type=float)
+    tz = request.args.get('tz', None, type=float)
 
-    # Get trj_mode parameter (default: wander)
+    # If any offset is specified, use the new offset-based rendering
+    if tx is not None or ty is not None or tz is not None:
+        tx = tx if tx is not None else 0.0
+        ty = ty if ty is not None else 0.0
+        tz = tz if tz is not None else 0.0
+        gs_image = processor.render_gs_with_offset(tx=tx, ty=ty, tz=tz)
+        if gs_image is not None:
+            frame_bgr = cv2.cvtColor(gs_image, cv2.COLOR_RGB2BGR)
+            _, jpeg = cv2.imencode('.jpg', frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            return Response(jpeg.tobytes(), mimetype='image/jpeg')
+        return jsonify({'error': 'GS render with offset failed'}), 500
+
+    # Get trj_mode parameter (default: wander) - fallback for no offsets
     trj_mode = request.args.get('trj_mode', 'wander')
     if trj_mode not in ['wander', 'dolly_zoom']:
         trj_mode = 'wander'

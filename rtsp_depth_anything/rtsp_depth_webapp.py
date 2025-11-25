@@ -70,6 +70,12 @@ class DepthStreamProcessor:
         self.gs_pipeline_interval = 1.0  # Seconds between GIANT inference runs
         self.gs_model_lock = threading.Lock()  # Lock to prevent concurrent GIANT inference
 
+        # Current camera offsets for GS rendering (set by client, used by all renders)
+        self.gs_camera_tx = 0.0
+        self.gs_camera_ty = 0.0
+        self.gs_camera_tz = 0.0
+        self.gs_camera_lock = threading.Lock()
+
         # Load mode configuration
         if mode not in self.MODES:
             raise ValueError(f"Invalid mode. Choose from: {list(self.MODES.keys())}")
@@ -665,6 +671,8 @@ end_header
     def render_gs_frame(self, trj_mode="wander"):
         """Render GS frame using cached prediction from pipeline (no separate inference)
 
+        Applies the current camera offsets (tx/ty/tz) to the rendering.
+
         Args:
             trj_mode: Trajectory mode - 'wander' or 'dolly_zoom' (default: wander)
         """
@@ -701,6 +709,19 @@ end_header
             if prediction.is_metric and prediction.scale_factor is not None:
                 extrinsics[:, :, :3, 3] /= prediction.scale_factor
 
+            # Apply current camera offsets
+            tx, ty, tz = self.get_camera_offsets()
+            if abs(tx) > 0.001 or abs(ty) > 0.001 or abs(tz) > 0.001:
+                # Calculate scale based on scene extent - use a small fraction for gentle movement
+                scene_extent = gaussians.means.max().item() - gaussians.means.min().item()
+                scale = scene_extent * 0.02  # Full drag = 2% of scene
+
+                # Apply offsets to extrinsics translation column
+                # extrinsics shape is [1, V, 4, 4], we modify the first view
+                extrinsics[0, 0, 0, 3] += tx * scale  # X translation
+                extrinsics[0, 0, 1, 3] += ty * scale  # Y translation
+                extrinsics[0, 0, 2, 3] += tz * scale  # Z translation (depth)
+
             # Render using the chunk renderer with specified trajectory mode
             rendered_color, _ = run_renderer_in_chunk_w_trj_mode(
                 gaussians=gaussians,
@@ -730,8 +751,11 @@ end_header
 
             self.gs_inference_time = (time.time() - start_time) * 1000
 
-            # Add info overlay
-            info_text = f"GS Render: {self.gs_inference_time:.0f}ms"
+            # Add info overlay with offset info
+            if abs(tx) > 0.001 or abs(ty) > 0.001 or abs(tz) > 0.001:
+                info_text = f"GS Custom: {self.gs_inference_time:.0f}ms | X:{tx:.2f} Y:{ty:.2f} Z:{tz:.2f}"
+            else:
+                info_text = f"GS Render: {self.gs_inference_time:.0f}ms"
             cv2.putText(gs_image, info_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
                        0.8, (0, 255, 0), 2)
 
@@ -795,21 +819,27 @@ end_header
                 extrinsics = extrinsics.unsqueeze(0)
             extrinsics = as_homogeneous(extrinsics).clone()  # ensure 4x4, make copy
 
-            # SIMPLE: Directly add offsets to the translation column of w2c matrix
-            # w2c matrix format: [R | t] where t = -R @ camera_position
-            # Adding to t directly shifts where the camera "looks from"
-            # Scale up the offsets significantly for visible effect
-            scale = 5.0  # Much larger scale for visible effect
-            extrinsics[0, 0, 3] += tx * scale  # X translation
-            extrinsics[0, 1, 3] += ty * scale  # Y translation
-            extrinsics[0, 2, 3] += tz * scale  # Z translation (depth)
-
             # Use the original intrinsics from prediction (normalized)
             intrinsics = torch.from_numpy(prediction.intrinsics).to(self.device).float()
             if len(intrinsics.shape) == 3:
                 intrinsics = intrinsics[0:1]  # [1, 3, 3]
 
-            print(f"[GS_OFFSET] tx={tx:.4f}, ty={ty:.4f}, tz={tz:.4f}, scaled: tx={tx*scale:.2f}, ty={ty*scale:.2f}, tz={tz*scale:.2f}")
+            # Calculate scale based on scene extent - use a small fraction for gentle movement
+            # Scene extent ~1000 units, but camera should move only a few units for visible effect
+            scene_extent = gaussians.means.max().item() - gaussians.means.min().item()
+            scale = scene_extent * 0.02  # Much smaller: full drag = 2% of scene
+
+            print(f"[GS_OFFSET] tx={tx:.4f}, ty={ty:.4f}, tz={tz:.4f}, scene_extent={scene_extent:.1f}, scale={scale:.1f}")
+            print(f"[GS_OFFSET] extrinsics translation column BEFORE: {extrinsics[0, :3, 3].tolist()}")
+
+            # SIMPLE: Directly add offsets to the translation column of w2c matrix
+            # w2c matrix format: [R | t] where t = -R @ camera_position
+            # Adding to t directly shifts where the camera "looks from"
+            extrinsics[0, 0, 3] += tx * scale  # X translation
+            extrinsics[0, 1, 3] += ty * scale  # Y translation
+            extrinsics[0, 2, 3] += tz * scale  # Z translation (depth)
+
+            print(f"[GS_OFFSET] extrinsics translation column AFTER: {extrinsics[0, :3, 3].tolist()}")
 
             # Render using render_3dgs directly
             rendered_color, rendered_depth = render_3dgs(
@@ -850,6 +880,28 @@ end_header
             import traceback
             traceback.print_exc()
             return None
+
+    def set_camera_offsets(self, tx=0.0, ty=0.0, tz=0.0):
+        """Set the current camera offsets used by all GS rendering.
+
+        Args:
+            tx: X translation offset
+            ty: Y translation offset
+            tz: Z translation offset (positive = zoom out)
+        """
+        with self.gs_camera_lock:
+            self.gs_camera_tx = tx
+            self.gs_camera_ty = ty
+            self.gs_camera_tz = tz
+
+    def get_camera_offsets(self):
+        """Get current camera offsets.
+
+        Returns:
+            Tuple of (tx, ty, tz)
+        """
+        with self.gs_camera_lock:
+            return (self.gs_camera_tx, self.gs_camera_ty, self.gs_camera_tz)
 
     def get_base_camera(self):
         """Get the base camera extrinsics from the current prediction
@@ -1653,6 +1705,9 @@ HTML_TEMPLATE = """
 
             // Enable interactive mode - the regular update loop will use the custom camera
             gsInteractiveMode = true;
+
+            // Sync offsets to server so model inference also uses this view
+            syncCameraToServer();
         }
 
         // Mouse up handler for GS view
@@ -1688,6 +1743,9 @@ HTML_TEMPLATE = """
 
             // Enable interactive mode - the regular update loop will use the custom camera
             gsInteractiveMode = true;
+
+            // Sync offsets to server so model inference also uses this view
+            syncCameraToServer();
         }
 
         // Reset GS camera to base
@@ -1696,8 +1754,23 @@ HTML_TEMPLATE = """
             gsCameraTransY = 0;
             gsCameraZoom = 1.0;
             gsInteractiveMode = false;
+            // Sync with server so model inference also uses default view
+            syncCameraToServer();
             // Resume normal trajectory mode rendering
             updateServerGS();
+        }
+
+        // Sync camera offsets to server - called when offsets change
+        // This ensures model inference (background pipeline) uses the same view
+        function syncCameraToServer() {
+            const tx = gsCameraTransX;
+            const ty = gsCameraTransY;
+            const tz = (gsCameraZoom - 1.0) * 0.5;  // Convert zoom to Z translation
+            fetch('/gs_set_camera', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ tx: tx, ty: ty, tz: tz })
+            }).catch(err => console.error('Failed to sync camera:', err));
         }
 
         // Nudge GS camera by a small amount in a given direction
@@ -1761,6 +1834,8 @@ HTML_TEMPLATE = """
 
             // Enable interactive mode - the regular update loop will use the custom camera
             gsInteractiveMode = true;
+            // Sync offsets to server so model inference also uses this view
+            syncCameraToServer();
             // Trigger immediate update with new camera
             updateServerGS();
         }
@@ -2798,6 +2873,32 @@ def gs_status():
         'model_loaded': processor.gs_model_loaded,
         'last_inference_ms': processor.gs_inference_time
     })
+
+@app.route('/gs_set_camera', methods=['POST'])
+def gs_set_camera():
+    """Set the current camera offsets for all GS rendering.
+
+    POST body should be JSON with tx, ty, tz fields.
+    Example: {"tx": 0.1, "ty": -0.05, "tz": 0.2}
+
+    These offsets are applied to all GS rendering including model inference.
+    """
+    from flask import request
+    try:
+        data = request.get_json()
+        tx = float(data.get('tx', 0.0))
+        ty = float(data.get('ty', 0.0))
+        tz = float(data.get('tz', 0.0))
+        processor.set_camera_offsets(tx, ty, tz)
+        return jsonify({'success': True, 'tx': tx, 'ty': ty, 'tz': tz})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+@app.route('/gs_get_camera')
+def gs_get_camera():
+    """Get the current camera offsets."""
+    tx, ty, tz = processor.get_camera_offsets()
+    return jsonify({'tx': tx, 'ty': ty, 'tz': tz})
 
 @app.route('/gs_splat')
 def gs_splat():

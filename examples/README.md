@@ -4,12 +4,14 @@ Real-time depth estimation examples for RTSP camera streams.
 
 ## Quick Start
 
+First, install Depth-Anything-3 from the repo root:
+```bash
+pip install -e ".[all]"
+```
+
 ### CLI Tool (Simple)
 
 ```bash
-# Install dependencies
-pip install opencv-python
-
 # Run with auto-detected settings
 python rtsp_depth_cli.py rtsp://your-camera-ip:554/stream
 
@@ -23,11 +25,8 @@ python rtsp_depth_cli.py rtsp://camera/stream --save-video --output-dir ./output
 ### Web Viewer (Full Featured)
 
 ```bash
-# Install additional dependencies
-pip install flask
-
 # Run web server
-python rtsp_depth_webapp.py --rtsp rtsp://camera/stream --port 5000
+python rtsp_depth_webapp.py rtsp://camera/stream --port 5000
 
 # Open browser to http://localhost:5000
 ```

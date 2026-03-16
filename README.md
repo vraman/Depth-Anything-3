@@ -192,10 +192,33 @@ Model = create_object(load_config("path/to/new/config"))
 
 
 
+## 📹 RTSP Streaming Examples
+
+Real-time depth estimation from RTSP camera streams, with web-based 3D visualization.
+
+```bash
+# Quick start
+pip install -e ".[all]"
+cd examples
+python rtsp_depth_webapp.py rtsp://your-camera-ip:554/stream
+
+# Open browser to http://localhost:5000
+```
+
+See [examples/README.md](examples/README.md) for full documentation, including:
+- CLI tool for headless processing
+- Common RTSP URL formats for various camera brands
+- Platform support (Jetson, NVIDIA GPU, Apple Silicon, CPU)
+
+**Jetson Setup:** See [docs/INSTALL_JETSON.md](docs/INSTALL_JETSON.md) for NVIDIA Jetson installation.
+
 ## 📚 Useful Documentation
 
 - 🖥️ [Command Line Interface](docs/CLI.md)
 - 📑 [Python API](docs/API.md)
+- 📹 [RTSP Examples](examples/README.md)
+- 🔧 [Jetson Installation](docs/INSTALL_JETSON.md)
+- ⚡ [Performance Optimizations](docs/OPTIMIZATIONS.md)
 <!-- - 🏁 [Visual Geometry Benchmark](docs/BENCHMARK.md) -->
 
 ## 🗂️ Model Cards
